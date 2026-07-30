@@ -2,6 +2,7 @@ import logging
 import time
 from typing import List, Optional
 from google.adk import Agent
+from google.adk.tools.skill_toolset import SkillToolset
 from config import PRO_MODEL, FLASH_MODEL
 from skills.registry import get_skill
 from session.session_manager import SessionManager
@@ -16,6 +17,16 @@ from tools.shell_tool import execute_command
 from tools.jira_tool import create_jira_ticket, update_jira_ticket_status, get_jira_ticket
 
 logger = logging.getLogger("skillforge.workflow.executor")
+
+# Guidance appended to every base prompt so the agent knows to pull domain
+# standards from the SkillToolset (progressive disclosure) instead of relying
+# on them being pre-injected into the system prompt.
+SKILL_USAGE_GUIDANCE = (
+    "\n\nYou have access to specialized domain skills via skill tools. "
+    "Before applying any standard, call `list_skills` to see what is available "
+    "and `load_skill` to read the full instructions of every skill relevant to "
+    "this task, then follow those instructions exactly."
+)
 
 # Base prompts kept under 150 words as required
 BASE_PROMPTS = {
@@ -111,27 +122,32 @@ class Executor:
                 else:
                     logger.warning(f"Skill '{sname}' not found in registry. Available skills: {list(get_skill.__self__.ALL_SKILLS.keys()) if hasattr(get_skill, '__self__') else 'unknown'}")
 
-        # 3. Assemble Dynamic System Instruction
-        instruction_lines = [base_prompt]
-        
+        # 3. Assemble the system instruction.
+        # Skills are NOT concatenated here anymore. They are exposed to the
+        # agent through a SkillToolset (progressive disclosure): only the
+        # short base prompt plus the skill-usage guidance rides on every call,
+        # while the full skill instructions are loaded on demand via the
+        # `load_skill` tool when the agent decides a skill is relevant.
+        system_instruction = base_prompt
         if active_skills:
-            instruction_lines.append("\n\n=== ACTIVE DOMAIN SKILLS (CRITICAL STANDARDS) ===")
-            for sk in active_skills:
-                instruction_lines.append(f"\nSkill: {sk.name}")
-                instruction_lines.append(f"Instructions:\n{sk.instructions}")
-                        
-        system_instruction = "\n".join(instruction_lines)
-        
-        # Log prompt details for telemetry
-        prompt_size = len(system_instruction.split())
-        logger.info(f"Compiled prompt size: ~{prompt_size} words. Skills loaded: {[sk.name for sk in active_skills]}")
+            system_instruction += SKILL_USAGE_GUIDANCE
 
-        # 4. Instantiate the ADK Agent with skills
+        # Log prompt details for telemetry. The base prompt is now tiny; the
+        # skill bodies are loaded per-turn instead of shipped every call.
+        prompt_size = len(system_instruction.split())
+        logger.info(f"Compiled prompt size: ~{prompt_size} words. Skills available via SkillToolset: {[sk.name for sk in active_skills]}")
+
+        # 4. Instantiate the ADK Agent, exposing the task-scoped skills through
+        # a SkillToolset alongside the regular execution tools.
+        tools = list(ALL_TOOLS)
+        if active_skills:
+            tools.insert(0, SkillToolset(skills=active_skills))
+
         adk_agent = Agent(
             name=task.agent,
             model=model_name,
             instruction=system_instruction,
-            tools=ALL_TOOLS
+            tools=tools
         )
 
         # 5. Assemble runtime prompt including history and input details

@@ -1,8 +1,11 @@
 from google.adk.skills import Skill
+from google.adk.skills.models import Frontmatter
 
 java_skill = Skill(
-    name="java-skill",
-    description="Rules and patterns for building robust Java applications.",
+    frontmatter=Frontmatter(
+        name="java-skill",
+        description="Rules and patterns for building robust Java applications.",
+    ),
     instructions="""
 Follow Java 21 best practices and enterprise standards.
 
@@ -17,8 +20,4 @@ Follow Java 21 best practices and enterprise standards.
 - Use records where appropriate.
 - Prefer Optional over null.
 """,
-    frontmatter={
-        "name": "java-skill",
-        "description": "Rules and patterns for building robust Java applications."
-    }
 )

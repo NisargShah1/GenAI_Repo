@@ -1,8 +1,11 @@
 from google.adk.skills import Skill
+from google.adk.skills.models import Frontmatter
 
 documentation_skill = Skill(
-    name="documentation-skill",
-    description="Standards for code documentation, README formatting, and API reference guides.",
+    frontmatter=Frontmatter(
+        name="documentation-skill",
+        description="Standards for code documentation, README formatting, and API reference guides.",
+    ),
     instructions="""
 Follow documentation best practices for code and projects.
 
@@ -12,8 +15,4 @@ Follow documentation best practices for code and projects.
 - Use Markdown formatting features (code blocks, tables, checklists, bold/italic text, alerts) to improve readability.
 - Ensure documentation is accurate, matching the actual codebase implementation.
 """,
-    frontmatter={
-        "name": "documentation-skill",
-        "description": "Standards for code documentation, README formatting, and API reference guides."
-    }
 )

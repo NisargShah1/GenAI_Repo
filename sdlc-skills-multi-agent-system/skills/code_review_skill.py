@@ -1,8 +1,11 @@
 from google.adk.skills import Skill
+from google.adk.skills.models import Frontmatter
 
 code_review_skill = Skill(
-    name="review-skill",
-    description="Rules and checklists for evaluating code quality, security, and standard compliance.",
+    frontmatter=Frontmatter(
+        name="review-skill",
+        description="Rules and checklists for evaluating code quality, security, and standard compliance.",
+    ),
     instructions="""
 Follow code review best practices and checklists.
 
@@ -14,8 +17,4 @@ Follow code review best practices and checklists.
 - Error Handling: Is there a fallback for exceptions? Are custom exception types defined?
 - Standards: Verify compliance with the target language style guide (e.g., Google Java style guide).
 """,
-    frontmatter={
-        "name": "review-skill",
-        "description": "Rules and checklists for evaluating code quality, security, and standard compliance."
-    }
 )

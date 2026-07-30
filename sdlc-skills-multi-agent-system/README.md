@@ -18,11 +18,12 @@ This system takes a **skills-based, just-in-time** approach:
 
 - **Small base prompts.** Each agent role (`requirement_agent`, `design_agent`, `coding_agent`, `testing_agent`, `review_agent`, `documentation_agent`) has a base prompt kept intentionally short (~under 150 words). See `BASE_PROMPTS` in [`workflow/executor.py`](workflow/executor.py).
 - **Skills are modular and loaded on demand.** Each skill (e.g. `java-skill`, `spring-skill`, `security-skill`) is a self-contained [`google.adk.skills.Skill`](skills/) with its own `instructions`. The full catalog lives in [`skills/registry.py`](skills/registry.py).
-- **Only relevant skills are injected.** During planning, the Coordinator assigns each task the exact `skills_needed`; keyword detection ([`skills/loader.py`](skills/loader.py)) maps requirement text to skills. At execution time the Executor appends **only those skills'** instructions to the base prompt — nothing more.
+- **Skills are exposed as tools, not injected into the prompt.** During planning, the Coordinator assigns each task the exact `skills_needed`; keyword detection ([`skills/loader.py`](skills/loader.py)) maps requirement text to skills. At execution time the Executor wraps **only those skills** in a [`SkillToolset`](https://google.github.io/adk-docs/skills/) and hands it to the agent alongside the regular tools. The agent then uses ADK **progressive disclosure**: only the lightweight L1 metadata (skill name + description) rides on every call, and the full L2 `instructions` are pulled in on demand via the auto-generated `load_skill` tool when the agent decides a skill is relevant.
 
 ```
-Final prompt  =  short base role prompt  +  ONLY the skills this task needs
-              (not: base prompt + all 10 skills, every time)
+Every call  =  short base role prompt  +  skill L1 metadata (name + description)
+On demand   =  agent calls load_skill(...) to pull a skill's full instructions
+            (not: base prompt + full text of every needed skill, every time)
 ```
 
 **The result:**
@@ -77,10 +78,10 @@ User requirement
 └─────────────┘                    └──────┬───────┘
       │  run next                          │
       ▼                                    ▼
-┌─────────────┐   base prompt +     ┌──────────────┐   tools    ┌──────────┐
-│  Executor   │   ONLY needed  ───▶ │  ADK Agent   │ ─────────▶ │  Tools   │
-│             │   skills            │  (Gemini)    │            │ fs/git/… │
-└──────┬──────┘                     └──────┬───────┘            └────┬─────┘
+┌─────────────┐   base prompt +     ┌──────────────┐   tools    ┌──────────────────┐
+│  Executor   │   SkillToolset ───▶ │  ADK Agent   │ ─────────▶ │  Tools           │
+│             │   (needed skills)   │  (Gemini)    │            │ fs/git/… + skills│
+└──────┬──────┘                     └──────┬───────┘            └────┬─────────────┘
        │ token + latency telemetry         │ output                  │ approval
        ▼                                    ▼                         ▼
    Database  ◀──── memory / decisions ──── Memory Manager      Human-in-the-loop

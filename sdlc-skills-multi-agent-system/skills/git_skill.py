@@ -1,8 +1,11 @@
 from google.adk.skills import Skill
+from google.adk.skills.models import Frontmatter
 
 git_skill = Skill(
-    name="git-skill",
-    description="Guidelines for version control commits, branches, and diff workflows.",
+    frontmatter=Frontmatter(
+        name="git-skill",
+        description="Guidelines for version control commits, branches, and diff workflows.",
+    ),
     instructions="""
 Follow Git best practices and Conventional Commits format.
 
@@ -19,8 +22,4 @@ Follow Git best practices and Conventional Commits format.
 - Separate header, body, and footer with blank lines when writing detailed commit messages.
 - Ensure only relevant, formatted files are committed.
 """,
-    frontmatter={
-        "name": "git-skill",
-        "description": "Guidelines for version control commits, branches, and diff workflows."
-    }
 )

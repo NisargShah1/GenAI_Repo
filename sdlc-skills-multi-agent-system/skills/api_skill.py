@@ -1,8 +1,11 @@
 from google.adk.skills import Skill
+from google.adk.skills.models import Frontmatter
 
 api_skill = Skill(
-    name="api-skill",
-    description="Best practices and standards for RESTful API design.",
+    frontmatter=Frontmatter(
+        name="api-skill",
+        description="Best practices and standards for RESTful API design.",
+    ),
     instructions="""
 Follow RESTful API design best practices.
 
@@ -21,8 +24,4 @@ Follow RESTful API design best practices.
 - Always return errors in a standard error payload format (timestamp, status, error, path, message).
 - Use camelCase for JSON keys in request/response payloads.
 """,
-    frontmatter={
-        "name": "api-skill",
-        "description": "Best practices and standards for RESTful API design."
-    }
 )

@@ -1,8 +1,11 @@
 from google.adk.skills import Skill
+from google.adk.skills.models import Frontmatter
 
 logging_skill = Skill(
-    name="logging-skill",
-    description="SLF4J and Logback guidelines for structured, meaningful logs.",
+    frontmatter=Frontmatter(
+        name="logging-skill",
+        description="SLF4J and Logback guidelines for structured, meaningful logs.",
+    ),
     instructions="""
 Follow SLF4J and Logback logging best practices.
 
@@ -16,8 +19,4 @@ Follow SLF4J and Logback logging best practices.
 - Use parameterized logging (e.g. logger.info("User {} logged in from {}", username, ip)) instead of string concatenation.
 - Make sure logs are structured and searchable.
 """,
-    frontmatter={
-        "name": "logging-skill",
-        "description": "SLF4J and Logback guidelines for structured, meaningful logs."
-    }
 )

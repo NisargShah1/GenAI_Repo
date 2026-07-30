@@ -1,8 +1,11 @@
 from google.adk.skills import Skill
+from google.adk.skills.models import Frontmatter
 
 security_skill = Skill(
-    name="security-skill",
-    description="Secure coding guidelines, OWASP standards, and encryption principles.",
+    frontmatter=Frontmatter(
+        name="security-skill",
+        description="Secure coding guidelines, OWASP standards, and encryption principles.",
+    ),
     instructions="""
 Follow secure coding guidelines and OWASP standards.
 
@@ -14,8 +17,4 @@ Follow secure coding guidelines and OWASP standards.
 - Error Handling: Avoid returning raw stack traces in HTTP responses (prevents information disclosure).
 - Secrets Management: Never commit raw credentials, tokens, or private keys to source control. Load them from env vars or vaults.
 """,
-    frontmatter={
-        "name": "security-skill",
-        "description": "Secure coding guidelines, OWASP standards, and encryption principles."
-    }
 )

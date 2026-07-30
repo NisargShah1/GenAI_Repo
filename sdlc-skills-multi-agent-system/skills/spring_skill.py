@@ -1,8 +1,11 @@
 from google.adk.skills import Skill
+from google.adk.skills.models import Frontmatter
 
 spring_skill = Skill(
-    name="spring-skill",
-    description="Rules and design patterns for building Spring Boot Web applications.",
+    frontmatter=Frontmatter(
+        name="spring-skill",
+        description="Rules and design patterns for building Spring Boot Web applications.",
+    ),
     instructions="""
 Follow Spring Boot best practices and design patterns.
 
@@ -15,8 +18,4 @@ Follow Spring Boot best practices and design patterns.
 - Manage database transactions using @Transactional appropriately at service layer.
 - Follow standard project layouts: controller, service, repository, model, dto, exception.
 """,
-    frontmatter={
-        "name": "spring-skill",
-        "description": "Rules and design patterns for building Spring Boot Web applications."
-    }
 )

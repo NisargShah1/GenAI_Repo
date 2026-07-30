@@ -1,8 +1,11 @@
 from google.adk.skills import Skill
+from google.adk.skills.models import Frontmatter
 
 architecture_skill = Skill(
-    name="architecture-skill",
-    description="System architecture patterns, database design, and sequence diagram guidelines.",
+    frontmatter=Frontmatter(
+        name="architecture-skill",
+        description="System architecture patterns, database design, and sequence diagram guidelines.",
+    ),
     instructions="""
 Follow system architecture and design best practices.
 
@@ -13,8 +16,4 @@ Follow system architecture and design best practices.
 - Design Patterns: Use standard enterprise integration patterns (DTO, Repository, Service Locator, Factory, Builder, Observer).
 - Scalability: Account for statelessness, session caching, and concurrency issues.
 """,
-    frontmatter={
-        "name": "architecture-skill",
-        "description": "System architecture patterns, database design, and sequence diagram guidelines."
-    }
 )

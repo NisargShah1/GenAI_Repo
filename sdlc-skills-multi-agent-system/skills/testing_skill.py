@@ -1,8 +1,11 @@
 from google.adk.skills import Skill
+from google.adk.skills.models import Frontmatter
 
 testing_skill = Skill(
-    name="testing-skill",
-    description="Standards and patterns for JUnit, Mockito, and Spring Boot testing.",
+    frontmatter=Frontmatter(
+        name="testing-skill",
+        description="Standards and patterns for JUnit, Mockito, and Spring Boot testing.",
+    ),
     instructions="""
 Follow JUnit 5 and Mockito testing best practices.
 
@@ -15,8 +18,4 @@ Follow JUnit 5 and Mockito testing best practices.
 - Ensure coverage for edge cases, null inputs, and expected exceptions.
 - For integration tests, use @SpringBootTest, @ActiveProfiles("test"), and MockMvc for Web layers.
 """,
-    frontmatter={
-        "name": "testing-skill",
-        "description": "Standards and patterns for JUnit, Mockito, and Spring Boot testing."
-    }
 )
