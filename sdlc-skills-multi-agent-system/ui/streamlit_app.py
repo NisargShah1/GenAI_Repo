@@ -50,7 +50,7 @@ def drain_live_events(event_queue, status_box):
     return drained
 
 
-def render_task_board(container, session_manager, sprint_id):
+def render_task_board(container, session_manager, sprint_id, interactive: bool = False):
     """Render the task board from fresh database state into a container."""
     db = session_manager.get_db()
     db.expire_all()
@@ -104,25 +104,48 @@ def render_task_board(container, session_manager, sprint_id):
         with col_done:
             st.markdown("#### ✅ COMPLETED")
             for item in [t for t in tasks if t.status == "COMPLETED"]:
-                st.markdown(
-                    f"""
-                    <div style='background: rgba(107, 203, 119, 0.1); border-left: 5px solid #6BCB77; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
-                        <b>✔️ {item.title}</b><br/>
-                        <span class='badge badge-completed'>{item.agent}</span>
-                        <p style='font-size:0.8rem;'>Stage: `{item.stage}` | Cached Tokens: `{item.cached_tokens or 0}`</p>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+                if interactive:
+                    with st.expander(f"✔️ {item.title}"):
+                        st.caption(
+                            f"Agent: `{item.agent}` | Stage: `{item.stage}` | "
+                            f"Cached Tokens: `{item.cached_tokens or 0}`"
+                        )
+                        st.text_area(
+                            "Result Output",
+                            value=item.output or "No output logged.",
+                            height=150,
+                            key=f"out_{item.id}",
+                        )
+                else:
+                    st.markdown(
+                        f"""
+                        <div style='background: rgba(107, 203, 119, 0.1); border-left: 5px solid #6BCB77; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
+                            <b>✔️ {item.title}</b><br/>
+                            <span class='badge badge-completed'>{item.agent}</span>
+                            <p style='font-size:0.8rem;'>Stage: `{item.stage}` | Cached Tokens: `{item.cached_tokens or 0}`</p>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
 
         failed_items = [t for t in tasks if t.status in ("FAILED", "REJECTED")]
         if failed_items:
             st.markdown("#### ❌ FAILED / REJECTED")
             for item in failed_items:
-                st.markdown(
-                    f"<div style='background: rgba(214, 48, 49, 0.1); border-left: 5px solid #d63031; border-radius: 8px; padding: 10px; margin-bottom: 10px;'><b>{item.title}</b><br/><span class='badge badge-progress'>{item.status}</span><p style='font-size:0.8rem;'>{item.output or ''}</p></div>",
-                    unsafe_allow_html=True,
-                )
+                if interactive:
+                    with st.expander(f"{item.status} • {item.title}"):
+                        st.caption(f"Agent: `{item.agent}` | Stage: `{item.stage}`")
+                        st.text_area(
+                            "Result Output",
+                            value=item.output or "No output logged.",
+                            height=150,
+                            key=f"err_out_{item.id}",
+                        )
+                else:
+                    st.markdown(
+                        f"<div style='background: rgba(214, 48, 49, 0.1); border-left: 5px solid #d63031; border-radius: 8px; padding: 10px; margin-bottom: 10px;'><b>{item.title}</b><br/><span class='badge badge-progress'>{item.status}</span><p style='font-size:0.8rem;'>{item.output or ''}</p></div>",
+                        unsafe_allow_html=True,
+                    )
 
 
 def run_with_live_updates(coordinator, session_manager, sprint_id, execute):
@@ -150,11 +173,11 @@ def run_with_live_updates(coordinator, session_manager, sprint_id, execute):
     live_board = st.empty()
     while not result.get("done") or not event_queue.empty():
         drain_live_events(event_queue, status_box)
-        render_task_board(live_board, session_manager, sprint_id)
+        render_task_board(live_board, session_manager, sprint_id, interactive=False)
         time.sleep(0.3)
 
     drain_live_events(event_queue, status_box)
-    render_task_board(live_board, session_manager, sprint_id)
+    render_task_board(live_board, session_manager, sprint_id, interactive=False)
     thread.join()
 
     if "error" in result:
@@ -429,7 +452,7 @@ else:
                 st.info(reply)
                 st.rerun()
         
-        render_task_board(st.container(), session_manager, sprint_id)
+        render_task_board(st.container(), session_manager, sprint_id, interactive=True)
                     
     with tab_memory:
         st.markdown("### 🧠 Long-Term memory & Decisions")
