@@ -30,17 +30,31 @@ class SessionManager:
 
         task_columns = {col["name"] for col in inspector.get_columns("tasks")}
         task_additions = {
+            "stage": "VARCHAR(50)",
+            "depends_on": "TEXT",
             "input_tokens": "INTEGER DEFAULT 0",
             "thoughts_tokens": "INTEGER DEFAULT 0",
             "output_tokens": "INTEGER DEFAULT 0",
+            "cached_tokens": "INTEGER DEFAULT 0",
             "total_tokens": "INTEGER DEFAULT 0",
             "latency_seconds": "FLOAT DEFAULT 0",
         }
-        missing = {name: ddl for name, ddl in task_additions.items() if name not in task_columns}
-        if missing:
+        missing_task_cols = {name: ddl for name, ddl in task_additions.items() if name not in task_columns}
+        if missing_task_cols:
             with self.engine.begin() as conn:
-                for name, ddl in missing.items():
+                for name, ddl in missing_task_cols.items():
                     conn.execute(text(f"ALTER TABLE tasks ADD COLUMN {name} {ddl}"))
+
+        memory_columns = {col["name"] for col in inspector.get_columns("memory_records")} if inspector.has_table("memory_records") else set()
+        memory_additions = {
+            "task_id": "INTEGER",
+            "stage": "VARCHAR(50)",
+        }
+        missing_mem_cols = {name: ddl for name, ddl in memory_additions.items() if name not in memory_columns}
+        if missing_mem_cols:
+            with self.engine.begin() as conn:
+                for name, ddl in missing_mem_cols.items():
+                    conn.execute(text(f"ALTER TABLE memory_records ADD COLUMN {name} {ddl}"))
 
     def get_db(self):
         return self.Session()
@@ -110,15 +124,18 @@ class SessionManager:
             sprint.adk_session_id = adk_session_id
             db.commit()
 
-    def add_task(self, sprint_id: int, title: str, agent: str, description: str = "", skills_needed: List[str] = [], sequence: int = 0) -> int:
+    def add_task(self, sprint_id: int, title: str, agent: str, description: str = "", skills_needed: List[str] = [], sequence: int = 0, stage: Optional[str] = None, depends_on: Optional[List[str]] = None) -> int:
         db = self.get_db()
         skills_str = ",".join(skills_needed) if skills_needed else ""
+        deps_str = json.dumps(depends_on) if depends_on else None
         task = Task(
             sprint_id=sprint_id,
             title=title,
             description=description,
             agent=agent,
             status='PENDING',
+            stage=stage,
+            depends_on=deps_str,
             skills_needed=skills_str,
             sequence=sequence
         )
@@ -161,9 +178,9 @@ class SessionManager:
         return f.content if f else None
 
     # Memory
-    def save_memory_record(self, sprint_id: int, role: str, content: str, type: str = 'short-term'):
+    def save_memory_record(self, sprint_id: int, role: str, content: str, type: str = 'short-term', task_id: Optional[int] = None, stage: Optional[str] = None):
         db = self.get_db()
-        record = MemoryRecord(sprint_id=sprint_id, role=role, content=content, type=type)
+        record = MemoryRecord(sprint_id=sprint_id, role=role, content=content, type=type, task_id=task_id, stage=stage)
         db.add(record)
         db.commit()
 

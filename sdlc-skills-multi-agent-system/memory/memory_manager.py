@@ -39,6 +39,56 @@ class MemoryManager:
             type='feedback'
         )
 
+    def save_task_result(self, sprint_id: int, task_id: int, stage: Optional[str], agent: str, title: str, output: str):
+        """Save completed task output to long-term memory with task_id and stage metadata."""
+        content_text = f"Task '{title}' (Agent: {agent}, Stage: {stage or 'GENERAL'}):\n{output}"
+        self.session_manager.save_memory_record(
+            sprint_id=sprint_id,
+            role='assistant',
+            content=content_text,
+            type='decision',
+            task_id=task_id,
+            stage=stage
+        )
+
+    def get_stage_context(self, sprint_id: int, current_stage: Optional[str]) -> str:
+        """
+        Retrieve targeted long-term memory context based on current stage prerequisites.
+        - TESTING requires CODING & REQUIREMENTS
+        - CODING requires DESIGN & REQUIREMENTS
+        - DESIGN requires REQUIREMENTS
+        - DOCUMENTATION requires CODING, DESIGN & REQUIREMENTS
+        """
+        stage_dependencies = {
+            "DESIGN": ["REQUIREMENTS"],
+            "CODING": ["REQUIREMENTS", "DESIGN"],
+            "TESTING": ["REQUIREMENTS", "CODING"],
+            "DOCUMENTATION": ["REQUIREMENTS", "DESIGN", "CODING"]
+        }
+
+        prereq_stages = stage_dependencies.get((current_stage or "").upper(), [])
+        db = self.session_manager.get_db()
+        from session.models import MemoryRecord
+
+        context_blocks = []
+        if prereq_stages:
+            records = db.query(MemoryRecord).filter(
+                MemoryRecord.sprint_id == sprint_id,
+                MemoryRecord.stage.in_(prereq_stages)
+            ).order_by(MemoryRecord.created_at.asc()).all()
+            for r in records:
+                context_blocks.append(f"### [Prerequisite Stage Context: {r.stage}]\n{r.content}")
+
+        # Always include user feedback records if available
+        feedback_records = db.query(MemoryRecord).filter(
+            MemoryRecord.sprint_id == sprint_id,
+            MemoryRecord.type == 'feedback'
+        ).order_by(MemoryRecord.created_at.asc()).all()
+        for fb in feedback_records:
+            context_blocks.append(f"### [User Feedback/Revisions]:\n{fb.content}")
+
+        return "\n\n".join(context_blocks)
+
     def get_active_chat_context(self, sprint_id: int) -> List[Dict[str, str]]:
         """
         Get all active messages.

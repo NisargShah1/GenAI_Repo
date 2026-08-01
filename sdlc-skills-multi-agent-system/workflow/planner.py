@@ -11,16 +11,19 @@ logger = logging.getLogger("skillforge.workflow.planner")
 class TaskPlan(BaseModel):
     title: str = Field(description="Short title of the task.")
     agent: str = Field(description="Target agent: 'requirement_agent', 'design_agent', 'coding_agent', 'testing_agent', 'review_agent', or 'documentation_agent'")
+    stage: Optional[str] = Field(default="CODING", description="SDLC stage: 'REQUIREMENTS', 'DESIGN', 'CODING', 'TESTING', or 'DOCUMENTATION'")
+    depends_on: Optional[List[str]] = Field(default=[], description="List of task titles that this task depends on for execution")
     description: str = Field(description="Clear execution details for the agent.")
     skills_needed: List[str] = Field(description="Specific skill names needed, e.g. ['java-skill', 'spring-skill', 'logging-skill']")
 
 class SprintPlan(BaseModel):
     sprint_title: str = Field(description="Short naming of the sprint.")
-    tasks: List[TaskPlan] = Field(description="List of sequential tasks for the lifecycle.")
+    tasks: List[TaskPlan] = Field(description="List of tasks forming the sprint DAG.")
 
 COORDINATOR_INSTRUCTION = (
-    "You are the Orchestrator. Break down requirements into a plan of sequential tasks. "
-    "For each task, designate the target Agent, required Skills, and tools. "
+    "You are the Orchestrator. Break down requirements into a plan of SDLC tasks. "
+    "For each task, specify the target Agent, SDLC Stage ('REQUIREMENTS', 'DESIGN', 'CODING', 'TESTING', 'DOCUMENTATION'), "
+    "list of parent task titles in 'depends_on' (leave empty [] for tasks that can run immediately in parallel), required Skills, and tools. "
     "Do not solve the tasks yourself; delegate to specialized agents. "
     "IMPORTANT: Use kebab-case for skill names (e.g., 'java-skill', 'spring-skill', 'api-skill', 'logging-skill', 'testing-skill', 'security-skill', 'git-skill', 'documentation-skill', 'review-skill', 'architecture-skill')."
     "\n\nIMPORTANT: You MUST respond with valid JSON matching the SprintPlan schema. "

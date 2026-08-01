@@ -15,7 +15,7 @@ sync across restarts.
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Callable
 
 from google.adk import Agent
 from google.adk.runners import Runner
@@ -36,16 +36,18 @@ class TokenUsage:
     input_tokens: int = 0
     thoughts_tokens: int = 0
     output_tokens: int = 0
+    cached_tokens: int = 0
     total_tokens: int = 0
 
     def add(self, usage_metadata) -> None:
         """Accumulate one event's ``usage_metadata`` (may be None)."""
         if usage_metadata is None:
             return
-        self.input_tokens += usage_metadata.prompt_token_count or 0
-        self.thoughts_tokens += usage_metadata.thoughts_token_count or 0
-        self.output_tokens += usage_metadata.candidates_token_count or 0
-        self.total_tokens += usage_metadata.total_token_count or 0
+        self.input_tokens += getattr(usage_metadata, "prompt_token_count", 0) or 0
+        self.thoughts_tokens += getattr(usage_metadata, "thoughts_token_count", 0) or 0
+        self.output_tokens += getattr(usage_metadata, "candidates_token_count", 0) or 0
+        self.cached_tokens += getattr(usage_metadata, "cached_content_token_count", 0) or 0
+        self.total_tokens += getattr(usage_metadata, "total_token_count", 0) or 0
 
 
 class ADKRunnerManager:
@@ -134,20 +136,16 @@ class ADKRunnerManager:
         return runner
 
     def run(self, agent: Agent, prompt: str, sprint_id: Optional[int] = None,
-            user_id: str = "default_user") -> str:
+            user_id: str = "default_user", event_callback: Optional[Callable] = None) -> str:
         """Run an ADK agent with a text prompt and return its final text output."""
         result_text, _ = self.run_with_usage(
-            agent, prompt, sprint_id=sprint_id, user_id=user_id
+            agent, prompt, sprint_id=sprint_id, user_id=user_id, event_callback=event_callback
         )
         return result_text
 
     def run_with_usage(self, agent: Agent, prompt: str, sprint_id: Optional[int] = None,
-                       user_id: str = "default_user") -> Tuple[str, TokenUsage]:
-        """Run an ADK agent and return both its text output and token usage.
-
-        Token counts are read from each event's ``usage_metadata`` (populated by
-        the Vertex AI Gemini response) and summed across the run.
-        """
+                       user_id: str = "default_user", event_callback: Optional[Callable] = None) -> Tuple[str, TokenUsage]:
+        """Run an ADK agent and return both its text output and token usage."""
         session_id = self.get_or_create_session(sprint_id, user_id)
         runner = self._get_runner(agent)
 
@@ -169,6 +167,22 @@ class ADKRunnerManager:
             text = self._extract_text(event)
             if text:
                 final_text_parts.append(text)
+                if event_callback:
+                    try:
+                        event_callback("TEXT", text)
+                    except Exception:
+                        pass
+
+            # Inspect tool call events for streaming UI
+            content = getattr(event, "content", None)
+            if content and getattr(content, "parts", None):
+                for part in content.parts:
+                    fn_call = getattr(part, "function_call", None)
+                    if fn_call and event_callback:
+                        try:
+                            event_callback("TOOL_CALL", {"name": fn_call.name, "args": dict(fn_call.args or {})})
+                        except Exception:
+                            pass
 
         result_text = "\n".join(final_text_parts) if final_text_parts else ""
 
@@ -203,16 +217,16 @@ def get_runner_manager() -> ADKRunnerManager:
 
 
 def run_agent_with_usage(agent: Agent, prompt: str, sprint_id: Optional[int] = None,
-                         user_id: str = "default_user") -> Tuple[str, TokenUsage]:
+                         user_id: str = "default_user", event_callback: Optional[Callable] = None) -> Tuple[str, TokenUsage]:
     """Delegating helper returning both the text output and token usage."""
     return get_runner_manager().run_with_usage(
-        agent, prompt, sprint_id=sprint_id, user_id=user_id
+        agent, prompt, sprint_id=sprint_id, user_id=user_id, event_callback=event_callback
     )
 
 
 def run_agent(agent: Agent, prompt: str, sprint_id: Optional[int] = None,
-              user_id: str = "default_user") -> str:
+              user_id: str = "default_user", event_callback: Optional[Callable] = None) -> str:
     """Backwards-compatible helper delegating to the shared ADKRunnerManager."""
     return get_runner_manager().run(
-        agent, prompt, sprint_id=sprint_id, user_id=user_id
+        agent, prompt, sprint_id=sprint_id, user_id=user_id, event_callback=event_callback
     )

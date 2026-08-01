@@ -147,18 +147,19 @@ with st.sidebar:
     st.markdown("### 📊 System Telemetry Traces")
     if active_session.active_sprint_id:
         tasks = db.query(Task).filter(Task.sprint_id == selected_sprint_id).all()
-        # Compile real telemetry stats from persisted per-task token usage.
-        completed_tasks = [t for t in tasks if t.status == 'COMPLETED']
+        # Compile real telemetry stats from persisted per-task        completed_tasks = [t for t in tasks if t.status == 'COMPLETED']
         total_tokens = sum(t.total_tokens or 0 for t in completed_tasks)
         input_tokens = sum(t.input_tokens or 0 for t in completed_tasks)
         thoughts_tokens = sum(t.thoughts_tokens or 0 for t in completed_tasks)
         output_tokens = sum(t.output_tokens or 0 for t in completed_tasks)
+        cached_tokens = sum(t.cached_tokens or 0 for t in completed_tasks)
         latencies = [t.latency_seconds or 0 for t in completed_tasks]
         avg_latency = (sum(latencies) / len(latencies)) if latencies else 0.0
         
         st.markdown(f"**Loaded Skills Count:** `{len(active_session.session_manager.load_sprint_state(selected_sprint_id).loaded_skills) if selected_sprint_id else 0}`")
         st.markdown(f"**Completed Steps:** `{len(completed_tasks)} / {len(tasks)}`")
         st.markdown(f"**Total Tokens Used:** `{total_tokens}`")
+        st.markdown(f"**💡 Tokens Saved via Caching:** `{cached_tokens}`")
         st.markdown(f"**↳ Input / Thoughts / Output:** `{input_tokens} / {thoughts_tokens} / {output_tokens}`")
         st.markdown(f"**Average Latency:** `{avg_latency:.2f}s / step`")
         
@@ -168,8 +169,7 @@ with st.sidebar:
             for ct in completed_tasks:
                 st.caption(
                     f"🤖 `{ct.agent}` | Skills: `{ct.skills_needed}` | "
-                    f"Tokens: `{ct.total_tokens or 0}` (in {ct.input_tokens or 0} / "
-                    f"think {ct.thoughts_tokens or 0} / out {ct.output_tokens or 0}) | "
+                    f"Tokens: `{ct.total_tokens or 0}` (Cached: {ct.cached_tokens or 0}) | "
                     f"Latency: `{(ct.latency_seconds or 0):.2f}s`"
                 )
     else:
@@ -241,39 +241,64 @@ else:
                 else:
                     st.json(args_parsed)
                 
-                col1, col2, col3 = st.columns([1, 1, 4])
-                with col1:
-                    if st.button("🟢 Approve", key=f"app_{req.id}"):
-                        result = coordinator.approve_and_execute(req.id)
-                        st.success(f"Approved & executed: {result}")
-                        st.rerun()
-                with col2:
+                col_app, col_rej = st.columns(2)
+                with col_app:
+                    if st.button(f"✅ Approve #{req.id}", key=f"app_{req.id}"):
+                        with st.spinner("Executing approved tool action..."):
+                            res = coordinator.approve_and_execute(req.id)
+                            st.success(res)
+                            st.rerun()
+                with col_rej:
                     feedback_input = st.text_input("Feedback if rejecting:", key=f"feed_text_{req.id}")
-                    if st.button("🔴 Reject", key=f"rej_{req.id}"):
+                    if st.button(f"❌ Reject #{req.id}", key=f"rej_{req.id}"):
                         coordinator.reject_action(req.id, feedback_input)
-                        st.warning("Rejected.")
+                        st.warning("Action rejected.")
                         st.rerun()
 
-    # 2. Tabs for Dashboard
-    tab_board, tab_memory, tab_skills = st.tabs(["📋 Sprint Board", "🧠 Long-Term Memory", "🛠️ Available Skills"])
-    
+    # Main Tabs
+    tab_board, tab_memory, tab_skills = st.tabs(["📋 DAG Sprint Board", "🧠 Memory & Decisions", "🛠️ Skills Library"])
+
     with tab_board:
         # Action Buttons
-        col_exec, col_stat = st.columns([2, 8])
+        col_exec, col_stat = st.columns([3, 7])
         with col_exec:
-            if st.button("⚡ Execute Next Step / Task"):
-                with st.spinner("Agent thinking & executing tools..."):
-                    reply = coordinator.chat("run next")
-                    st.info(reply)
-                    st.rerun()
+            if st.button("⚡ Execute Ready DAG Tasks (Parallel)"):
+                status_box = st.status("⚡ Agent Execution Stream...", expanded=True)
+                def live_event_handler(event_type, payload):
+                    if event_type == "TEXT":
+                        status_box.write(f"💬 {payload[:150]}...")
+                    elif event_type == "TOOL_CALL":
+                        status_box.write(f"🔧 **Tool Called:** `{payload.get('name')}` | Args: `{payload.get('args')}`")
+                    elif event_type == "STATUS_CHANGE":
+                        status_box.write(f"🔄 **Task Status:** `{payload.get('title')}` ➔ `{payload.get('status')}`")
+
+                reply = coordinator.execute_next_pending_task(event_callback=live_event_handler)
+                status_box.update(label="✅ Execution Step Completed!", state="complete", expanded=False)
+                st.info(reply)
+                st.rerun()
         
-        # Kanban Board
+        # Kanban Board with 4 Columns
         tasks = db.query(Task).filter(Task.sprint_id == sprint_id).all()
         
-        col_pending, col_progress, col_done = st.columns(3)
+        col_waiting, col_pending, col_progress, col_done = st.columns(4)
         
+        with col_waiting:
+            st.markdown("#### ⏳ WAITING DEP")
+            waiting_items = [t for t in tasks if t.status == 'WAITING_DEPENDENCY']
+            for item in waiting_items:
+                st.markdown(
+                    f"""
+                    <div style='background: rgba(255, 159, 67, 0.1); border-left: 5px solid #ff9f43; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
+                        <b>{item.title}</b><br/>
+                        <span class='badge badge-pending'>{item.agent}</span>
+                        <p style='font-size:0.8rem; margin-top:5px;'>Deps: {item.depends_on or 'None'}</p>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
+
         with col_pending:
-            st.markdown("#### ⏳ PENDING")
+            st.markdown("#### 📋 PENDING")
             pending_items = [t for t in tasks if t.status == 'PENDING']
             for item in pending_items:
                 st.markdown(
@@ -281,7 +306,7 @@ else:
                     <div style='background: rgba(255, 217, 61, 0.1); border-left: 5px solid #FFD93D; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
                         <b>{item.title}</b><br/>
                         <span class='badge badge-pending'>{item.agent}</span>
-                        <p style='font-size:0.9rem; margin-top:5px;'>{item.description or ''}</p>
+                        <p style='font-size:0.9rem; margin-top:5px;'>Stage: `{item.stage or 'CODING'}`</p>
                     </div>
                     """,
                     unsafe_allow_html=True
@@ -307,7 +332,7 @@ else:
             completed_items = [t for t in tasks if t.status == 'COMPLETED']
             for item in completed_items:
                 with st.expander(f"✔️ {item.title}"):
-                    st.caption(f"Agent: `{item.agent}` | Skills: `{item.skills_needed}`")
+                    st.caption(f"Agent: `{item.agent}` | Stage: `{item.stage}` | Cached Tokens: `{item.cached_tokens or 0}`")
                     st.text_area("Result Output", value=item.output or "No output logged.", height=150, key=f"out_{item.id}")
                     
     with tab_memory:

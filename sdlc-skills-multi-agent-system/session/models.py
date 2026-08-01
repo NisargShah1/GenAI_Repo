@@ -25,7 +25,9 @@ class Task(Base):
     title = Column(String(200), nullable=False)
     description = Column(Text, nullable=True)
     agent = Column(String(100), nullable=False)
-    status = Column(String(50), default='PENDING') # PENDING, IN_PROGRESS, COMPLETED
+    status = Column(String(50), default='PENDING') # PENDING, WAITING_DEPENDENCY, IN_PROGRESS, COMPLETED, REJECTED, FAILED
+    stage = Column(String(50), nullable=True) # REQUIREMENTS, DESIGN, CODING, TESTING, DOCUMENTATION
+    depends_on = Column(Text, nullable=True) # JSON string or comma-separated list of parent task titles/IDs
     skills_needed = Column(Text, nullable=True) # comma-separated list of skill names
     output = Column(Text, nullable=True)
     sequence = Column(Integer, default=0)
@@ -33,6 +35,7 @@ class Task(Base):
     input_tokens = Column(Integer, default=0)
     thoughts_tokens = Column(Integer, default=0)
     output_tokens = Column(Integer, default=0)
+    cached_tokens = Column(Integer, default=0) # tokens saved via context caching
     total_tokens = Column(Integer, default=0)
     latency_seconds = Column(Float, default=0.0)
 
@@ -52,6 +55,8 @@ class MemoryRecord(Base):
     __tablename__ = 'memory_records'
     id = Column(Integer, primary_key=True, autoincrement=True)
     sprint_id = Column(Integer, ForeignKey('sprints.id'), nullable=False)
+    task_id = Column(Integer, ForeignKey('tasks.id'), nullable=True)
+    stage = Column(String(50), nullable=True)
     role = Column(String(50), nullable=False) # user, assistant, system
     content = Column(Text, nullable=False)
     type = Column(String(50), default='short-term') # short-term, summary, decision, feedback

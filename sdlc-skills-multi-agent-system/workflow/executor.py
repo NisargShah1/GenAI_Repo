@@ -1,6 +1,6 @@
 import logging
 import time
-from typing import List, Optional
+from typing import List, Optional, Callable
 from google.adk import Agent
 from google.adk.tools.skill_toolset import SkillToolset
 from config import PRO_MODEL, FLASH_MODEL
@@ -86,7 +86,7 @@ class Executor:
         self.session_manager = session_manager
         self.memory_manager = memory_manager
 
-    def execute_task(self, sprint_id: int, task_id: int, previous_context: str = "") -> str:
+    def execute_task(self, sprint_id: int, task_id: int, previous_context: str = "", event_callback: Optional[Callable] = None) -> str:
         """
         Dynamically construct agent prompt, load skills, invoke ADK agent, and update DB.
         """
@@ -99,6 +99,12 @@ class Executor:
         logger.info(f"Starting execution of task: '{task.title}' by agent '{task.agent}'")
         task.status = "IN_PROGRESS"
         db.commit()
+
+        if event_callback:
+            try:
+                event_callback("STATUS_CHANGE", {"task_id": task.id, "title": task.title, "status": "IN_PROGRESS"})
+            except Exception:
+                pass
 
         # 1. Resolve agent and model selection
         agent_type = task.agent.strip().lower()
@@ -120,25 +126,17 @@ class Executor:
                 if skill:
                     active_skills.append(skill)
                 else:
-                    logger.warning(f"Skill '{sname}' not found in registry. Available skills: {list(get_skill.__self__.ALL_SKILLS.keys()) if hasattr(get_skill, '__self__') else 'unknown'}")
+                    logger.warning(f"Skill '{sname}' not found in registry.")
 
-        # 3. Assemble the system instruction.
-        # Skills are NOT concatenated here anymore. They are exposed to the
-        # agent through a SkillToolset (progressive disclosure): only the
-        # short base prompt plus the skill-usage guidance rides on every call,
-        # while the full skill instructions are loaded on demand via the
-        # `load_skill` tool when the agent decides a skill is relevant.
+        # 3. Assemble system instruction
         system_instruction = base_prompt
         if active_skills:
             system_instruction += SKILL_USAGE_GUIDANCE
 
-        # Log prompt details for telemetry. The base prompt is now tiny; the
-        # skill bodies are loaded per-turn instead of shipped every call.
         prompt_size = len(system_instruction.split())
         logger.info(f"Compiled prompt size: ~{prompt_size} words. Skills available via SkillToolset: {[sk.name for sk in active_skills]}")
 
-        # 4. Instantiate the ADK Agent, exposing the task-scoped skills through
-        # a SkillToolset alongside the regular execution tools.
+        # 4. Instantiate the ADK Agent
         tools = list(ALL_TOOLS)
         if active_skills:
             tools.insert(0, SkillToolset(skills=active_skills))
@@ -150,12 +148,16 @@ class Executor:
             tools=tools
         )
 
-        # 5. Assemble runtime prompt including history and input details
+        # 5. Retrieve Stage-Targeted Context
+        stage_context = self.memory_manager.get_stage_context(sprint_id, task.stage)
+        combined_context = f"{previous_context}\n\n{stage_context}".strip()
+
+        # Assemble runtime prompt including history and input details
         task_prompt = (
             f"Active sprint task: {task.title}\n"
             f"Description: {task.description}\n\n"
-            f"=== CONTEXT FROM PREVIOUS STEPS ===\n"
-            f"{previous_context}\n\n"
+            f"=== TARGETED STAGE & HISTORICAL CONTEXT ===\n"
+            f"{combined_context}\n\n"
             f"Execute the task and output the final result. If you use files or run shell commands, "
             f"invoke the appropriate tools. Ensure you explain what was done."
         )
@@ -163,7 +165,7 @@ class Executor:
         try:
             # Run the agent via Runner, capturing real Gemini token usage.
             start_time = time.perf_counter()
-            output_text, usage = run_agent_with_usage(adk_agent, task_prompt, sprint_id=sprint_id)
+            output_text, usage = run_agent_with_usage(adk_agent, task_prompt, sprint_id=sprint_id, event_callback=event_callback)
             latency = time.perf_counter() - start_time
 
             # 6. Update database and memories
@@ -172,27 +174,38 @@ class Executor:
             task.input_tokens = usage.input_tokens
             task.thoughts_tokens = usage.thoughts_tokens
             task.output_tokens = usage.output_tokens
+            task.cached_tokens = usage.cached_tokens
             task.total_tokens = usage.total_tokens
             task.latency_seconds = latency
             db.commit()
 
-            # Record in memory
+            if event_callback:
+                try:
+                    event_callback("STATUS_CHANGE", {"task_id": task.id, "title": task.title, "status": "COMPLETED"})
+                except Exception:
+                    pass
+
+            # Save result to stage-targeted memory
+            self.memory_manager.save_task_result(
+                sprint_id=sprint_id,
+                task_id=task.id,
+                stage=task.stage,
+                agent=task.agent,
+                title=task.title,
+                output=output_text
+            )
+
+            # Record in chat memory
             self.memory_manager.add_chat_message(
                 sprint_id=sprint_id,
                 role='assistant',
                 content=f"[Agent: {task.agent}] completed task: '{task.title}'. Result summary:\n{output_text[:300]}..."
             )
-            self.memory_manager.save_decision(
-                sprint_id=sprint_id,
-                decision=f"Completed Task: {task.title} by {task.agent}."
-            )
 
-            # Log metrics telemetry with real token usage from Vertex AI.
             logger.info(
-                f"[TELEMETRY] Agent: {task.agent} | Skill size: {len(active_skills)} | "
-                f"Prompt size: {prompt_size} words | Input tokens: {usage.input_tokens} | "
-                f"Thoughts tokens: {usage.thoughts_tokens} | Output tokens: {usage.output_tokens} | "
-                f"Total tokens: {usage.total_tokens} | Latency: {latency:.2f}s"
+                f"[TELEMETRY] Agent: {task.agent} | Skills: {len(active_skills)} | "
+                f"Input tokens: {usage.input_tokens} | Cached tokens: {usage.cached_tokens} | "
+                f"Output tokens: {usage.output_tokens} | Total tokens: {usage.total_tokens} | Latency: {latency:.2f}s"
             )
 
             return output_text

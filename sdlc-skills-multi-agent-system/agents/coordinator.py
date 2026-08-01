@@ -1,5 +1,5 @@
 import logging
-from typing import Optional, List
+from typing import Optional, List, Callable
 from google.adk import Agent
 from config import FLASH_MODEL, get_genai_client
 from session.session_manager import SessionManager
@@ -93,7 +93,9 @@ class Coordinator:
                     agent=task_plan.agent,
                     description=task_plan.description,
                     skills_needed=task_plan.skills_needed,
-                    sequence=idx
+                    sequence=idx,
+                    stage=getattr(task_plan, 'stage', None),
+                    depends_on=getattr(task_plan, 'depends_on', None)
                 )
                 
             self.session_manager.update_sprint_status(sprint_id, 'IN_PROGRESS')
@@ -101,11 +103,13 @@ class Coordinator:
             # Formulate response markdown
             response = f"### 🚀 New Sprint Initiated: **{plan.sprint_title}**\n\n"
             response += "The coordinator has created the following SDLC sprint plan:\n\n"
-            response += "| Seq | Task Title | Assigned Agent | Skills Needed |\n"
-            response += "| --- | --- | --- | --- |\n"
+            response += "| Seq | Task Title | Stage | Assigned Agent | Depends On | Skills Needed |\n"
+            response += "| --- | --- | --- | --- | --- | --- |\n"
             for idx, t in enumerate(plan.tasks):
                 skills_str = ", ".join(t.skills_needed)
-                response += f"| {idx+1} | {t.title} | `{t.agent}` | *{skills_str}* |\n"
+                deps_str = ", ".join(t.depends_on) if getattr(t, 'depends_on', None) else "None (Parallel)"
+                stage_str = getattr(t, 'stage', 'CODING')
+                response += f"| {idx+1} | {t.title} | `{stage_str}` | `{t.agent}` | *{deps_str}* | *{skills_str}* |\n"
                 
             response += "\nTo start executing, send **'run next'** or click the execute button."
             return response
@@ -115,9 +119,9 @@ class Coordinator:
             active_session.active_sprint_id = None
             return f"Failed to generate sprint plan: {e}. Please try again."
 
-    def execute_next_pending_task(self) -> str:
+    def execute_next_pending_task(self, event_callback: Optional[Callable] = None) -> str:
         """
-        Locates and executes the next pending task in sequence.
+        Locates ready pending tasks (whose dependencies are met) and executes them concurrently.
         """
         sprint_id = active_session.active_sprint_id
         if not sprint_id:
@@ -126,60 +130,78 @@ class Coordinator:
         db = self.session_manager.get_db()
         from session.models import Task
         
-        # Find next pending task
-        next_task = db.query(Task).filter(
-            Task.sprint_id == sprint_id,
-            Task.status == 'PENDING'
-        ).order_by(Task.sequence.asc()).first()
+        all_tasks = db.query(Task).filter(Task.sprint_id == sprint_id).all()
+        completed_titles = {t.title for t in all_tasks if t.status == 'COMPLETED'}
 
-        if not next_task:
-            # Mark sprint completed
-            self.session_manager.update_sprint_status(sprint_id, 'COMPLETED')
-            return "🎉 All tasks in the sprint are already completed! The sprint is complete."
+        # Evaluate pending tasks DAG dependencies
+        ready_tasks = []
+        waiting_tasks = []
+        for t in all_tasks:
+            if t.status in ('PENDING', 'WAITING_DEPENDENCY'):
+                deps = []
+                if t.depends_on:
+                    try:
+                        deps = json.loads(t.depends_on) if isinstance(t.depends_on, str) else t.depends_on
+                    except Exception:
+                        deps = [x.strip() for x in t.depends_on.split(",") if x.strip()]
 
-        # Compile previous task outputs to act as context
-        completed_tasks = db.query(Task).filter(
-            Task.sprint_id == sprint_id,
-            Task.status == 'COMPLETED'
-        ).order_by(Task.sequence.asc()).all()
+                # Check if all dependencies are satisfied
+                if all(dep in completed_titles for dep in deps):
+                    ready_tasks.append(t)
+                else:
+                    t.status = 'WAITING_DEPENDENCY'
+                    waiting_tasks.append(t)
+                    if event_callback:
+                        try:
+                            event_callback("STATUS_CHANGE", {"task_id": t.id, "title": t.title, "status": "WAITING_DEPENDENCY"})
+                        except Exception:
+                            pass
+        db.commit()
 
-        context_parts = []
-        for t in completed_tasks:
-            context_parts.append(f"### Output of previous task '{t.title}' (by {t.agent}):\n{t.output}")
-            
-        # Also retrieve relevant semantic memory
-        relevant_memories = self.memory_manager.retrieve_relevant_memory(sprint_id, next_task.title)
-        if relevant_memories:
-            context_parts.append("### Relevant Historical Context:\n" + "\n".join(relevant_memories))
-
-        context_text = "\n\n".join(context_parts)
-
-        # Run task execution
-        try:
-            output = self.executor.execute_task(sprint_id, next_task.id, context_text)
-            
-            # Print execution result summary
-            response = f"### ✅ Completed Task: **{next_task.title}** (`{next_task.agent}`)\n\n"
-            response += f"{output}\n\n"
-            
-            # Check if there are more tasks remaining
-            remaining = db.query(Task).filter(
-                Task.sprint_id == sprint_id,
-                Task.status == 'PENDING'
-            ).count()
-            
-            if remaining > 0:
-                response += f"*There are {remaining} task(s) remaining. Send **'run next'** to continue.*"
-            else:
+        if not ready_tasks:
+            remaining_count = len([t for t in all_tasks if t.status not in ('COMPLETED', 'FAILED')])
+            if remaining_count == 0:
                 self.session_manager.update_sprint_status(sprint_id, 'COMPLETED')
-                response += "🎉 All tasks are complete! The sprint is officially finished."
-                
-            return response
-            
-        except Exception as e:
-            if "ACTION_REQUIRED" in str(e):
-                return str(e)
-            return f"❌ Execution failed for task '{next_task.title}': {e}"
+                return "🎉 All tasks in the sprint are completed!"
+            return f"⏳ {len(waiting_tasks)} task(s) are waiting on dependencies to complete."
+
+        # Execute ready tasks (in parallel if multiple tasks are ready)
+        import concurrent.futures
+        results = []
+
+        def _run_single_task(task_obj):
+            completed_tasks = db.query(Task).filter(
+                Task.sprint_id == sprint_id,
+                Task.status == 'COMPLETED'
+            ).order_by(Task.sequence.asc()).all()
+
+            context_parts = []
+            for ct in completed_tasks:
+                context_parts.append(f"Output of previous task '{ct.title}' ({ct.agent}):\n{ct.output}")
+
+            context_text = "\n\n".join(context_parts)
+            return task_obj.title, task_obj.agent, self.executor.execute_task(sprint_id, task_obj.id, context_text, event_callback=event_callback)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(ready_tasks), 4)) as executor:
+            future_to_task = {executor.submit(_run_single_task, t): t for t in ready_tasks}
+            for future in concurrent.futures.as_completed(future_to_task):
+                t_title, t_agent, output = future.result()
+                results.append(f"### ✅ Completed Task: **{t_title}** (`{t_agent}`)\n\n{output}")
+
+        response = "\n\n---\n\n".join(results)
+        
+        # Check remaining tasks in sprint
+        db.expire_all()
+        all_tasks_after = db.query(Task).filter(Task.sprint_id == sprint_id).all()
+        pending_remaining = [t for t in all_tasks_after if t.status in ('PENDING', 'WAITING_DEPENDENCY')]
+        
+        if pending_remaining:
+            response += f"\n\n*There are {len(pending_remaining)} task(s) remaining. Send **'run next'** to continue.*"
+        else:
+            self.session_manager.update_sprint_status(sprint_id, 'COMPLETED')
+            response += "\n\n🎉 All tasks are complete! The sprint is officially finished."
+
+        return response
 
     def approve_and_execute(self, request_id: int) -> str:
         """Mark an approval request APPROVED and actually run the pending action.

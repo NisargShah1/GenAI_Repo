@@ -18,6 +18,12 @@ class _StubMemoryManager:
     def save_decision(self, *args, **kwargs):
         pass
 
+    def save_task_result(self, *args, **kwargs):
+        pass
+
+    def get_stage_context(self, *args, **kwargs):
+        return ""
+
 
 @pytest.fixture
 def session_manager():
@@ -29,7 +35,7 @@ def _capture_agent(monkeypatch):
     inspect the Agent that would have been executed."""
     captured = {}
 
-    def fake_run(agent, prompt, sprint_id=None, user_id="default_user"):
+    def fake_run(agent, prompt, sprint_id=None, user_id="default_user", **kwargs):
         captured["agent"] = agent
         captured["prompt"] = prompt
         return "done", TokenUsage(input_tokens=1, output_tokens=1, total_tokens=2)
