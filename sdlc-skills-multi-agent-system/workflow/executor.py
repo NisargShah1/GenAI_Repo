@@ -145,7 +145,7 @@ class Executor:
             name=task.agent,
             model=model_name,
             instruction=system_instruction,
-            tools=tools
+            tools=tools,
         )
 
         # 5. Retrieve Stage-Targeted Context
@@ -212,6 +212,11 @@ class Executor:
 
         except Exception as e:
             logger.error(f"Execution failed for task {task_id}: {e}")
-            task.status = "PENDING"
+            task.status = "FAILED"
             db.commit()
+            if event_callback:
+                try:
+                    event_callback("STATUS_CHANGE", {"task_id": task.id, "title": task.title, "status": "FAILED"})
+                except Exception:
+                    pass
             raise e

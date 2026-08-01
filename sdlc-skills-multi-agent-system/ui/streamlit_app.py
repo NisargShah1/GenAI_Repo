@@ -1,8 +1,15 @@
 import sys
 import os
+import queue
+import threading
+import time
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import streamlit as st
+try:
+    from streamlit.runtime.scriptrunner import add_script_run_ctx
+except ImportError:  # pragma: no cover - compatibility with older Streamlit
+    add_script_run_ctx = None
 
 # Set page config — MUST be the very first Streamlit command
 st.set_page_config(
@@ -17,6 +24,168 @@ from agents.coordinator import Coordinator
 from session import active_session
 from session.models import Sprint, Task, ApprovalRequest
 from skills.registry import ALL_SKILLS
+
+
+def drain_live_events(event_queue, status_box):
+    """Render queued coordinator events from the Streamlit script thread."""
+    drained = 0
+    while True:
+        try:
+            event_type, payload = event_queue.get_nowait()
+        except queue.Empty:
+            break
+        drained += 1
+        if event_type == "TEXT":
+            status_box.write(f"💬 {payload[:150]}...")
+        elif event_type == "TOOL_CALL":
+            status_box.write(
+                f"🔧 **Tool Called:** `{payload.get('name')}` | "
+                f"Args: `{payload.get('args')}`"
+            )
+        elif event_type == "STATUS_CHANGE":
+            status_box.write(
+                f"🔄 **Task Status:** `{payload.get('title')}` ➔ "
+                f"`{payload.get('status')}`"
+            )
+    return drained
+
+
+def render_task_board(container, session_manager, sprint_id, interactive: bool = False):
+    """Render the task board from fresh database state into a container."""
+    db = session_manager.get_db()
+    db.expire_all()
+    tasks = db.query(Task).filter(Task.sprint_id == sprint_id).all()
+
+    with container.container():
+        col_waiting, col_pending, col_progress, col_done = st.columns(4)
+
+        with col_waiting:
+            st.markdown("#### ⏳ WAITING DEP")
+            for item in [t for t in tasks if t.status == "WAITING_DEPENDENCY"]:
+                st.markdown(
+                    f"""
+                    <div style='background: rgba(255, 159, 67, 0.1); border-left: 5px solid #ff9f43; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
+                        <b>{item.title}</b><br/>
+                        <span class='badge badge-pending'>{item.agent}</span>
+                        <p style='font-size:0.8rem; margin-top:5px;'>Deps: {item.depends_on or 'None'}</p>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+        with col_pending:
+            st.markdown("#### 📋 PENDING")
+            for item in [t for t in tasks if t.status == "PENDING"]:
+                st.markdown(
+                    f"""
+                    <div style='background: rgba(255, 217, 61, 0.1); border-left: 5px solid #FFD93D; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
+                        <b>{item.title}</b><br/>
+                        <span class='badge badge-pending'>{item.agent}</span>
+                        <p style='font-size:0.9rem; margin-top:5px;'>Stage: `{item.stage or 'CODING'}`</p>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+        with col_progress:
+            st.markdown("#### ⚙️ IN PROGRESS")
+            for item in [t for t in tasks if t.status == "IN_PROGRESS"]:
+                st.markdown(
+                    f"""
+                    <div style='background: rgba(108, 92, 231, 0.1); border-left: 5px solid #6C5CE7; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
+                        <b>{item.title}</b><br/>
+                        <span class='badge badge-progress'>{item.agent}</span>
+                        <p style='font-size:0.9rem; margin-top:5px;'>{item.description or ''}</p>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+        with col_done:
+            st.markdown("#### ✅ COMPLETED")
+            for item in [t for t in tasks if t.status == "COMPLETED"]:
+                if interactive:
+                    with st.expander(f"✔️ {item.title}"):
+                        st.caption(
+                            f"Agent: `{item.agent}` | Stage: `{item.stage}` | "
+                            f"Cached Tokens: `{item.cached_tokens or 0}`"
+                        )
+                        st.text_area(
+                            "Result Output",
+                            value=item.output or "No output logged.",
+                            height=150,
+                            key=f"out_{item.id}",
+                        )
+                else:
+                    st.markdown(
+                        f"""
+                        <div style='background: rgba(107, 203, 119, 0.1); border-left: 5px solid #6BCB77; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
+                            <b>✔️ {item.title}</b><br/>
+                            <span class='badge badge-completed'>{item.agent}</span>
+                            <p style='font-size:0.8rem;'>Stage: `{item.stage}` | Cached Tokens: `{item.cached_tokens or 0}`</p>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+        failed_items = [t for t in tasks if t.status in ("FAILED", "REJECTED")]
+        if failed_items:
+            st.markdown("#### ❌ FAILED / REJECTED")
+            for item in failed_items:
+                if interactive:
+                    with st.expander(f"{item.status} • {item.title}"):
+                        st.caption(f"Agent: `{item.agent}` | Stage: `{item.stage}`")
+                        st.text_area(
+                            "Result Output",
+                            value=item.output or "No output logged.",
+                            height=150,
+                            key=f"err_out_{item.id}",
+                        )
+                else:
+                    st.markdown(
+                        f"<div style='background: rgba(214, 48, 49, 0.1); border-left: 5px solid #d63031; border-radius: 8px; padding: 10px; margin-bottom: 10px;'><b>{item.title}</b><br/><span class='badge badge-progress'>{item.status}</span><p style='font-size:0.8rem;'>{item.output or ''}</p></div>",
+                        unsafe_allow_html=True,
+                    )
+
+
+def run_with_live_updates(coordinator, session_manager, sprint_id, execute):
+    """Run coordinator work in the background and render updates on the main thread."""
+    event_queue = queue.Queue()
+    result = {}
+    status_box = st.status("⚡ Agent Execution Stream...", expanded=True)
+
+    def event_sink(event_type, payload):
+        event_queue.put((event_type, payload))
+
+    def worker():
+        try:
+            result["reply"] = execute(event_callback=event_sink)
+        except BaseException as exc:  # surface worker failures in the UI
+            result["error"] = exc
+        finally:
+            result["done"] = True
+
+    thread = threading.Thread(target=worker, name="sprint-coordinator", daemon=True)
+    if add_script_run_ctx is not None:
+        add_script_run_ctx(thread)
+    thread.start()
+
+    live_board = st.empty()
+    while not result.get("done") or not event_queue.empty():
+        drain_live_events(event_queue, status_box)
+        render_task_board(live_board, session_manager, sprint_id, interactive=False)
+        time.sleep(0.3)
+
+    drain_live_events(event_queue, status_box)
+    render_task_board(live_board, session_manager, sprint_id, interactive=False)
+    thread.join()
+
+    if "error" in result:
+        status_box.update(label="❌ Execution failed", state="error", expanded=True)
+        raise result["error"]
+
+    status_box.update(label="✅ Execution Completed!", state="complete", expanded=False)
+    return result.get("reply", "")
 
 # Initialize coordinator
 if "coordinator" not in st.session_state:
@@ -147,7 +316,8 @@ with st.sidebar:
     st.markdown("### 📊 System Telemetry Traces")
     if active_session.active_sprint_id:
         tasks = db.query(Task).filter(Task.sprint_id == selected_sprint_id).all()
-        # Compile real telemetry stats from persisted per-task        completed_tasks = [t for t in tasks if t.status == 'COMPLETED']
+        # Compile real telemetry stats from persisted per-task results.
+        completed_tasks = [t for t in tasks if t.status == 'COMPLETED']
         total_tokens = sum(t.total_tokens or 0 for t in completed_tasks)
         input_tokens = sum(t.input_tokens or 0 for t in completed_tasks)
         thoughts_tokens = sum(t.thoughts_tokens or 0 for t in completed_tasks)
@@ -260,80 +430,26 @@ else:
 
     with tab_board:
         # Action Buttons
-        col_exec, col_stat = st.columns([3, 7])
+        col_exec, col_full, col_stat = st.columns([2, 2, 6])
+        run_action = None
         with col_exec:
             if st.button("⚡ Execute Ready DAG Tasks (Parallel)"):
-                status_box = st.status("⚡ Agent Execution Stream...", expanded=True)
-                def live_event_handler(event_type, payload):
-                    if event_type == "TEXT":
-                        status_box.write(f"💬 {payload[:150]}...")
-                    elif event_type == "TOOL_CALL":
-                        status_box.write(f"🔧 **Tool Called:** `{payload.get('name')}` | Args: `{payload.get('args')}`")
-                    elif event_type == "STATUS_CHANGE":
-                        status_box.write(f"🔄 **Task Status:** `{payload.get('title')}` ➔ `{payload.get('status')}`")
+                run_action = coordinator.execute_next_pending_task
+        with col_full:
+            if st.button("🚀 Run Full Sprint DAG"):
+                run_action = coordinator.execute_sprint_dag
 
-                reply = coordinator.execute_next_pending_task(event_callback=live_event_handler)
-                status_box.update(label="✅ Execution Step Completed!", state="complete", expanded=False)
-                st.info(reply)
-                st.rerun()
+        if run_action is not None:
+            reply = run_with_live_updates(
+                coordinator,
+                session_manager,
+                sprint_id,
+                run_action,
+            )
+            st.info(reply)
+            st.rerun()
         
-        # Kanban Board with 4 Columns
-        tasks = db.query(Task).filter(Task.sprint_id == sprint_id).all()
-        
-        col_waiting, col_pending, col_progress, col_done = st.columns(4)
-        
-        with col_waiting:
-            st.markdown("#### ⏳ WAITING DEP")
-            waiting_items = [t for t in tasks if t.status == 'WAITING_DEPENDENCY']
-            for item in waiting_items:
-                st.markdown(
-                    f"""
-                    <div style='background: rgba(255, 159, 67, 0.1); border-left: 5px solid #ff9f43; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
-                        <b>{item.title}</b><br/>
-                        <span class='badge badge-pending'>{item.agent}</span>
-                        <p style='font-size:0.8rem; margin-top:5px;'>Deps: {item.depends_on or 'None'}</p>
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
-
-        with col_pending:
-            st.markdown("#### 📋 PENDING")
-            pending_items = [t for t in tasks if t.status == 'PENDING']
-            for item in pending_items:
-                st.markdown(
-                    f"""
-                    <div style='background: rgba(255, 217, 61, 0.1); border-left: 5px solid #FFD93D; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
-                        <b>{item.title}</b><br/>
-                        <span class='badge badge-pending'>{item.agent}</span>
-                        <p style='font-size:0.9rem; margin-top:5px;'>Stage: `{item.stage or 'CODING'}`</p>
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
-                
-        with col_progress:
-            st.markdown("#### ⚙️ IN PROGRESS")
-            progress_items = [t for t in tasks if t.status == 'IN_PROGRESS']
-            for item in progress_items:
-                st.markdown(
-                    f"""
-                    <div style='background: rgba(108, 92, 231, 0.1); border-left: 5px solid #6C5CE7; border-radius: 8px; padding: 10px; margin-bottom: 10px;'>
-                        <b>{item.title}</b><br/>
-                        <span class='badge badge-progress'>{item.agent}</span>
-                        <p style='font-size:0.9rem; margin-top:5px;'>{item.description or ''}</p>
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
-                
-        with col_done:
-            st.markdown("#### ✅ COMPLETED")
-            completed_items = [t for t in tasks if t.status == 'COMPLETED']
-            for item in completed_items:
-                with st.expander(f"✔️ {item.title}"):
-                    st.caption(f"Agent: `{item.agent}` | Stage: `{item.stage}` | Cached Tokens: `{item.cached_tokens or 0}`")
-                    st.text_area("Result Output", value=item.output or "No output logged.", height=150, key=f"out_{item.id}")
+        render_task_board(st.container(), session_manager, sprint_id, interactive=True)
                     
     with tab_memory:
         st.markdown("### 🧠 Long-Term memory & Decisions")

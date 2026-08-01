@@ -5,13 +5,14 @@ from typing import List, Optional
 from google.adk import Agent
 from config import PRO_MODEL
 from workflow.adk_runner import run_agent
+from workflow.stages import default_stage_for_agent
 
 logger = logging.getLogger("skillforge.workflow.planner")
 
 class TaskPlan(BaseModel):
     title: str = Field(description="Short title of the task.")
     agent: str = Field(description="Target agent: 'requirement_agent', 'design_agent', 'coding_agent', 'testing_agent', 'review_agent', or 'documentation_agent'")
-    stage: Optional[str] = Field(default="CODING", description="SDLC stage: 'REQUIREMENTS', 'DESIGN', 'CODING', 'TESTING', or 'DOCUMENTATION'")
+    stage: Optional[str] = Field(default=None, description="SDLC stage: REQUIREMENTS, DESIGN, CODING, TESTING, REVIEW, or DOCUMENTATION")
     depends_on: Optional[List[str]] = Field(default=[], description="List of task titles that this task depends on for execution")
     description: str = Field(description="Clear execution details for the agent.")
     skills_needed: List[str] = Field(description="Specific skill names needed, e.g. ['java-skill', 'spring-skill', 'logging-skill']")
@@ -22,9 +23,11 @@ class SprintPlan(BaseModel):
 
 COORDINATOR_INSTRUCTION = (
     "You are the Orchestrator. Break down requirements into a plan of SDLC tasks. "
-    "For each task, specify the target Agent, SDLC Stage ('REQUIREMENTS', 'DESIGN', 'CODING', 'TESTING', 'DOCUMENTATION'), "
+    "For each task, specify the target Agent, SDLC Stage ('REQUIREMENTS', 'DESIGN', 'CODING', 'TESTING', 'REVIEW', 'DOCUMENTATION'), "
     "list of parent task titles in 'depends_on' (leave empty [] for tasks that can run immediately in parallel), required Skills, and tools. "
     "Do not solve the tasks yourself; delegate to specialized agents. "
+    "Respect lifecycle ordering: DESIGN follows REQUIREMENTS, CODING follows DESIGN, TESTING follows CODING, REVIEW follows TESTING, and DOCUMENTATION follows REVIEW. "
+    "Tasks in the same stage may run in parallel; explicit depends_on may add dependencies but must not bypass stage prerequisites. "
     "IMPORTANT: Use kebab-case for skill names (e.g., 'java-skill', 'spring-skill', 'api-skill', 'logging-skill', 'testing-skill', 'security-skill', 'git-skill', 'documentation-skill', 'review-skill', 'architecture-skill')."
     "\n\nIMPORTANT: You MUST respond with valid JSON matching the SprintPlan schema. "
     "Do not include markdown formatting, code fences, or any text outside the JSON object."
@@ -68,7 +71,10 @@ class Planner:
                 clean_text = clean_text[:-3].strip()
             
             data = json.loads(clean_text)
-            return SprintPlan(**data)
+            plan = SprintPlan(**data)
+            for task in plan.tasks:
+                task.stage = (task.stage or default_stage_for_agent(task.agent)).upper()
+            return plan
         except Exception as e:
             logger.error(f"Failed to parse result as SprintPlan: {e}")
             logger.warning("Using fallback mock plan due to parsing failure")
@@ -79,7 +85,8 @@ class Planner:
                         title="Analyze Requirements",
                         agent="requirement_agent",
                         description=f"Convert this requirement to tasks: {requirement}",
-                        skills_needed=["java-skill"]
+                        skills_needed=["java-skill"],
+                        stage="REQUIREMENTS",
                     )
                 ]
             )

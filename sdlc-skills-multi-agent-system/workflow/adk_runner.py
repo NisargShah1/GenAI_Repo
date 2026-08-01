@@ -18,15 +18,21 @@ from dataclasses import dataclass
 from typing import Dict, Optional, Tuple, Callable
 
 from google.adk import Agent
+from google.adk.agents.context_cache_config import ContextCacheConfig
+from google.adk.apps import App
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
+from config import ENABLE_CONTEXT_CACHE
 from session import active_session
 
 logger = logging.getLogger("skillforge.workflow.adk_runner")
 
 APP_NAME = "skillforge"
+CONTEXT_CACHE_MIN_TOKENS = 2048
+CONTEXT_CACHE_TTL_SECONDS = 1800
+CONTEXT_CACHE_INTERVALS = 10
 
 
 @dataclass
@@ -127,9 +133,21 @@ class ADKRunnerManager:
     def _get_runner(self, agent: Agent) -> Runner:
         runner = self._runners.get(id(agent))
         if runner is None:
+            app = App(
+                name=APP_NAME,
+                root_agent=agent,
+                context_cache_config=(
+                    ContextCacheConfig(
+                        min_tokens=CONTEXT_CACHE_MIN_TOKENS,
+                        ttl_seconds=CONTEXT_CACHE_TTL_SECONDS,
+                        cache_intervals=CONTEXT_CACHE_INTERVALS,
+                    )
+                    if ENABLE_CONTEXT_CACHE
+                    else None
+                ),
+            )
             runner = Runner(
-                agent=agent,
-                app_name=APP_NAME,
+                app=app,
                 session_service=self._session_service,
             )
             self._runners[id(agent)] = runner

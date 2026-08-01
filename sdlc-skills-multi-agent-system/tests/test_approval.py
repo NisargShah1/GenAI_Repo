@@ -59,3 +59,19 @@ def test_create_approval_request_uses_sorted_keys(active_sprint):
     sm.create_approval_request(sprint_id, "write_file", {"path": "a.md", "content": "x"})
     req = sm.get_pending_approvals(sprint_id)[0]
     assert req.arguments == json.dumps({"path": "a.md", "content": "x"}, sort_keys=True)
+
+
+def test_execute_command_is_auto_approved_while_write_file_is_gated(active_sprint):
+    sm, sprint_id = active_sprint
+
+    approved, message = check_approval("execute_command", {"command": "echo safe"})
+    assert approved is True
+    assert message == "APPROVED"
+    assert sm.get_pending_approvals(sprint_id) == []
+
+    approved, message = check_approval(
+        "write_file", {"path": "a.md", "content": "x"}
+    )
+    assert approved is False
+    assert "ACTION_REQUIRED" in message
+    assert len(sm.get_pending_approvals(sprint_id)) == 1
