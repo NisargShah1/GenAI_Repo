@@ -153,7 +153,7 @@ User requirement
 | ![Requirement agent](docs/1%20-%20Requirement-agent.jpg) | ![Design agent (human-in-loop)](docs/2%20-%20design-agent-with-human-in-loop.jpg) |
 | ![Coding agent](docs/3%20-%20coding-agent-code-generator.jpg) | ![Skill library](docs/skill-library.jpg) |
 | ![Sprint tasks progress](docs/sprint-tasks-progress.jpg) | ![Agent workflow chat](docs/agent-workflow-chat.jpg) |
-
+| ![context caching](docs/context-caching.jpg) | ![sprint task run progress](docs/sprint-task-run-progress.jpg) |
 ---
 
 ## 📦 End-to-End Setup Guide
