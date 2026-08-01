@@ -4,6 +4,7 @@ from google import genai
 from config import FLASH_MODEL
 from session.session_manager import SessionManager
 from memory.vector_memory import SimpleVectorSearch
+from workflow.stages import STAGE_PREREQUISITES
 
 logger = logging.getLogger("skillforge.memory")
 
@@ -59,14 +60,7 @@ class MemoryManager:
         - DESIGN requires REQUIREMENTS
         - DOCUMENTATION requires CODING, DESIGN & REQUIREMENTS
         """
-        stage_dependencies = {
-            "DESIGN": ["REQUIREMENTS"],
-            "CODING": ["REQUIREMENTS", "DESIGN"],
-            "TESTING": ["REQUIREMENTS", "CODING"],
-            "DOCUMENTATION": ["REQUIREMENTS", "DESIGN", "CODING"]
-        }
-
-        prereq_stages = stage_dependencies.get((current_stage or "").upper(), [])
+        prereq_stages = STAGE_PREREQUISITES.get((current_stage or "").upper(), [])
         db = self.session_manager.get_db()
         from session.models import MemoryRecord
 

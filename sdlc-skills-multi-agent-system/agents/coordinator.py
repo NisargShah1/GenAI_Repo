@@ -1,4 +1,6 @@
 import logging
+import json
+import concurrent.futures
 from typing import Optional, List, Callable
 from google.adk import Agent
 from config import FLASH_MODEL, get_genai_client
@@ -8,6 +10,7 @@ from memory.memory_manager import MemoryManager
 from workflow.planner import Planner, SprintPlan
 from workflow.executor import Executor
 from workflow.adk_runner import run_agent, get_runner_manager
+from workflow.stages import STAGE_PREREQUISITES, default_stage_for_agent
 
 logger = logging.getLogger("skillforge.agents.coordinator")
 
@@ -127,73 +130,60 @@ class Coordinator:
         if not sprint_id:
             return "No active sprint session found."
 
-        db = self.session_manager.get_db()
-        from session.models import Task
-        
-        all_tasks = db.query(Task).filter(Task.sprint_id == sprint_id).all()
-        completed_titles = {t.title for t in all_tasks if t.status == 'COMPLETED'}
-
-        # Evaluate pending tasks DAG dependencies
-        ready_tasks = []
-        waiting_tasks = []
-        for t in all_tasks:
-            if t.status in ('PENDING', 'WAITING_DEPENDENCY'):
-                deps = []
-                if t.depends_on:
-                    try:
-                        deps = json.loads(t.depends_on) if isinstance(t.depends_on, str) else t.depends_on
-                    except Exception:
-                        deps = [x.strip() for x in t.depends_on.split(",") if x.strip()]
-
-                # Check if all dependencies are satisfied
-                if all(dep in completed_titles for dep in deps):
-                    ready_tasks.append(t)
-                else:
-                    t.status = 'WAITING_DEPENDENCY'
-                    waiting_tasks.append(t)
-                    if event_callback:
-                        try:
-                            event_callback("STATUS_CHANGE", {"task_id": t.id, "title": t.title, "status": "WAITING_DEPENDENCY"})
-                        except Exception:
-                            pass
-        db.commit()
+        ready_tasks = self._resolve_ready_tasks(sprint_id, event_callback)
 
         if not ready_tasks:
-            remaining_count = len([t for t in all_tasks if t.status not in ('COMPLETED', 'FAILED')])
+            db = self.session_manager.get_db()
+            from session.models import Task
+            all_tasks = db.query(Task).filter(Task.sprint_id == sprint_id).all()
+            remaining_count = len([t for t in all_tasks if t.status not in ('COMPLETED', 'FAILED', 'REJECTED')])
             if remaining_count == 0:
                 self.session_manager.update_sprint_status(sprint_id, 'COMPLETED')
                 return "🎉 All tasks in the sprint are completed!"
-            return f"⏳ {len(waiting_tasks)} task(s) are waiting on dependencies to complete."
+            return self._deadlock_message(all_tasks)
 
-        # Execute ready tasks (in parallel if multiple tasks are ready)
-        import concurrent.futures
         results = []
 
-        def _run_single_task(task_obj):
+        def _run_single_task(task_id):
+            db = self.session_manager.get_db()
+            from session.models import Task
+            task_obj = db.query(Task).filter(Task.id == task_id).first()
             completed_tasks = db.query(Task).filter(
-                Task.sprint_id == sprint_id,
-                Task.status == 'COMPLETED'
+                Task.sprint_id == sprint_id, Task.status == 'COMPLETED'
             ).order_by(Task.sequence.asc()).all()
+            context_text = "\n\n".join(
+                f"Output of previous task '{ct.title}' ({ct.agent}):\n{ct.output}"
+                for ct in completed_tasks
+            )
+            try:
+                output = self.executor.execute_task(sprint_id, task_id, context_text, event_callback=event_callback)
+                return task_obj.title, task_obj.agent, output, None
+            except Exception as exc:
+                task_obj.status = "FAILED"
+                db.commit()
+                self._emit_status(event_callback, task_obj, "FAILED")
+                return task_obj.title, task_obj.agent, "", exc
+            finally:
+                self.session_manager.Session.remove()
 
-            context_parts = []
-            for ct in completed_tasks:
-                context_parts.append(f"Output of previous task '{ct.title}' ({ct.agent}):\n{ct.output}")
-
-            context_text = "\n\n".join(context_parts)
-            return task_obj.title, task_obj.agent, self.executor.execute_task(sprint_id, task_obj.id, context_text, event_callback=event_callback)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(ready_tasks), 4)) as executor:
-            future_to_task = {executor.submit(_run_single_task, t): t for t in ready_tasks}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(ready_tasks), 4)) as pool:
+            future_to_task = {pool.submit(_run_single_task, t.id): t for t in ready_tasks}
             for future in concurrent.futures.as_completed(future_to_task):
-                t_title, t_agent, output = future.result()
-                results.append(f"### ✅ Completed Task: **{t_title}** (`{t_agent}`)\n\n{output}")
+                task = future_to_task[future]
+                t_title, t_agent, output, error = future.result()
+                if error:
+                    results.append(f"### ❌ Failed Task: **{t_title}** (`{t_agent}`)\n\n{error}")
+                else:
+                    results.append(f"### ✅ Completed Task: **{t_title}** (`{t_agent}`)\n\n{output}")
 
         response = "\n\n---\n\n".join(results)
         
         # Check remaining tasks in sprint
+        db = self.session_manager.get_db()
+        from session.models import Task
         db.expire_all()
         all_tasks_after = db.query(Task).filter(Task.sprint_id == sprint_id).all()
-        pending_remaining = [t for t in all_tasks_after if t.status in ('PENDING', 'WAITING_DEPENDENCY')]
+        pending_remaining = [t for t in all_tasks_after if t.status in ('PENDING', 'WAITING_DEPENDENCY', 'IN_PROGRESS')]
         
         if pending_remaining:
             response += f"\n\n*There are {len(pending_remaining)} task(s) remaining. Send **'run next'** to continue.*"
@@ -202,6 +192,122 @@ class Coordinator:
             response += "\n\n🎉 All tasks are complete! The sprint is officially finished."
 
         return response
+
+    def _resolve_ready_tasks(self, sprint_id: int, event_callback: Optional[Callable] = None):
+        """Resolve explicit and lifecycle-stage dependencies for one sprint."""
+        db = self.session_manager.get_db()
+        from session.models import Task
+        tasks = db.query(Task).filter(Task.sprint_id == sprint_id).all()
+        by_title = {t.title.strip().casefold(): t for t in tasks}
+        by_id = {str(t.id): t for t in tasks}
+        completed = {t.id for t in tasks if t.status == "COMPLETED"}
+        ready = []
+        for task in tasks:
+            if task.status not in ("PENDING", "WAITING_DEPENDENCY"):
+                continue
+            stage = (task.stage or default_stage_for_agent(task.agent)).upper()
+            if not task.stage:
+                task.stage = stage
+            raw_deps = task.depends_on
+            if isinstance(raw_deps, str):
+                try:
+                    deps = json.loads(raw_deps) if raw_deps.strip().startswith("[") else [x.strip() for x in raw_deps.split(",") if x.strip()]
+                except (TypeError, ValueError):
+                    deps = [x.strip() for x in raw_deps.split(",") if x.strip()]
+            else:
+                deps = raw_deps or []
+            explicit_ok = True
+            for dep in deps:
+                dep_task = by_id.get(str(dep).strip()) or by_title.get(str(dep).strip().casefold())
+                if dep_task is None or dep_task.id not in completed:
+                    explicit_ok = False
+                    break
+            prereq_stages = STAGE_PREREQUISITES.get(stage, [])
+            stage_ok = all(
+                other.id in completed
+                for other in tasks
+                if (other.stage or default_stage_for_agent(other.agent)).upper() in prereq_stages
+            )
+            if explicit_ok and stage_ok:
+                ready.append(task)
+            else:
+                transitioned = task.status != "WAITING_DEPENDENCY"
+                if transitioned:
+                    task.status = "WAITING_DEPENDENCY"
+                    self._emit_status(event_callback, task, "WAITING_DEPENDENCY")
+        db.commit()
+        return ready
+
+    @staticmethod
+    def _emit_status(event_callback, task, status):
+        if event_callback:
+            try:
+                event_callback("STATUS_CHANGE", {"task_id": task.id, "title": task.title, "status": status})
+            except Exception:
+                pass
+
+    @staticmethod
+    def _deadlock_message(tasks):
+        unresolved = [t.title for t in tasks if t.status in ("PENDING", "WAITING_DEPENDENCY")]
+        return "⛔ DAG halted: no runnable tasks remain. Unresolved dependencies, an unknown dependency title, or a dependency cycle affects: " + ", ".join(unresolved)
+
+    def execute_sprint_dag(self, event_callback: Optional[Callable] = None, max_workers: int = 4) -> str:
+        """Execute all runnable sprint tasks, dynamically releasing dependents."""
+        sprint_id = active_session.active_sprint_id
+        if not sprint_id:
+            return "No active sprint session found."
+        results = []
+        running = {}
+
+        def run_task(task_id):
+            db = self.session_manager.get_db()
+            from session.models import Task
+            task = db.query(Task).filter(Task.id == task_id).first()
+            completed = db.query(Task).filter(Task.sprint_id == sprint_id, Task.status == "COMPLETED").all()
+            context = "\n\n".join(f"Output of previous task '{t.title}' ({t.agent}):\n{t.output}" for t in completed)
+            try:
+                output = self.executor.execute_task(sprint_id, task_id, context, event_callback=event_callback)
+                return task.title, task.agent, output, None
+            except Exception as exc:
+                task.status = "FAILED"
+                db.commit()
+                self._emit_status(event_callback, task, "FAILED")
+                return task.title, task.agent, "", exc
+            finally:
+                self.session_manager.Session.remove()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            while True:
+                ready = self._resolve_ready_tasks(sprint_id, event_callback)
+                for task in ready:
+                    if task.id not in running:
+                        task.status = "IN_PROGRESS"
+                        self.session_manager.get_db().commit()
+                        self._emit_status(event_callback, task, "IN_PROGRESS")
+                        running[task.id] = pool.submit(run_task, task.id)
+                if running:
+                    done, _ = concurrent.futures.wait(
+                        list(running.values()), return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for future in done:
+                        task_id = next(key for key, value in running.items() if value is future)
+                        del running[task_id]
+                        title, agent, output, error = future.result()
+                        if error:
+                            results.append(f"### ❌ Failed Task: **{title}** (`{agent}`)\n\n{error}")
+                        else:
+                            results.append(f"### ✅ Completed Task: **{title}** (`{agent}`)\n\n{output}")
+                    continue
+                db = self.session_manager.get_db()
+                from session.models import Task
+                tasks = db.query(Task).filter(Task.sprint_id == sprint_id).all()
+                incomplete = [t for t in tasks if t.status not in ("COMPLETED", "FAILED", "REJECTED")]
+                if not incomplete:
+                    self.session_manager.update_sprint_status(sprint_id, "COMPLETED")
+                    break
+                results.append(self._deadlock_message(tasks))
+                break
+        return "\n\n---\n\n".join(results) or "No tasks were runnable."
 
     def approve_and_execute(self, request_id: int) -> str:
         """Mark an approval request APPROVED and actually run the pending action.
@@ -226,7 +332,12 @@ class Coordinator:
 
     def reject_action(self, request_id: int, feedback: str = "") -> str:
         """Mark an approval request REJECTED with optional feedback."""
+        db = self.session_manager.get_db()
+        from session.models import ApprovalRequest
+        req = db.query(ApprovalRequest).filter(ApprovalRequest.id == request_id).first()
         self.session_manager.handle_approval(request_id, False, feedback)
+        if req and feedback.strip():
+            self.memory_manager.save_feedback(req.sprint_id, feedback.strip())
         return "Rejected."
 
     def get_sprint_status_report(self) -> str:
@@ -245,10 +356,10 @@ class Coordinator:
         report += f"**Requirement:** {state.requirement[:120]}...\n"
         report += f"**Sprint Status:** `{state.status}`\n\n"
         
-        report += "| Task Title | Assigned Agent | Status |\n"
-        report += "| --- | --- | --- |\n"
+        report += "| Task Title | Stage | Depends On | Assigned Agent | Status |\n"
+        report += "| --- | --- | --- | --- | --- |\n"
         for t in state.tasks:
-            report += f"| {t.title} | `{t.agent}` | `{t.status}` |\n"
+            report += f"| {t.title} | `{t.stage}` | `{', '.join(t.depends_on) or 'None'}` | `{t.agent}` | `{t.status}` |\n"
             
         return report
 

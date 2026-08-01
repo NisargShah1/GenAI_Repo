@@ -1,10 +1,10 @@
 # Comprehensive Implementation Plan - SDLC Multi-Agent System Upgrade
 
 This plan consolidates all architectural enhancements:
-1. **Parallel Task Execution (DAG)**: Multithreaded execution of independent sprint tasks via `ThreadPoolExecutor`, respecting task dependencies.
-2. **Parallel Tool Dispatch**: Concurrent Python execution for Gemini's native parallel function calls.
+1. **Parallel Task Execution (DAG)**: Multithreaded execution of independent sprint tasks via `ThreadPoolExecutor`, respecting explicit dependencies and canonical SDLC stage dependencies.
+2. **Parallel Tool Dispatch**: Provided natively by the installed ADK; no application-level dispatcher is required.
 3. **Real-Time Streamlit UI & Live Streaming**: Live task status board (`PENDING`, `WAITING_DEPENDENCY`, `IN_PROGRESS`, `COMPLETED`, `REJECTED`) and real-time streaming of agent thoughts, tool calls, and skill activations (`st.status`).
-4. **Gemini Context Caching & Token Savings Telemetry**: Caching system instructions and skill contexts to track and display total tokens saved.
+4. **Gemini Context Caching & Token Savings Telemetry**: Best-effort, opt-in Gemini `caches.create` caching for reusable instructions estimated at 1,024+ tokens, keyed in-process by model and instruction hash. The `ENABLE_CONTEXT_CACHE` flag defaults to off. The current base prompts are under 150 words, so explicit caching cannot trigger today; `cached_tokens` telemetry currently reflects Gemini's implicit caching. Cache creation errors, missing credentials, and short content fall back to uncached execution.
 5. **Progressive Skill Disclosure (`SkillToolset`)**: Exposing task-scoped skills via `SkillToolset` so agents load full skill instructions on-demand via `load_skill` tool calls.
 6. **Human-in-the-Loop Feedback Persistence & Tool Guarding**: Storing rejection feedback in `ApprovalRequest` and `MemoryRecord`, returning feedback directly to agents on tool rejection, and indexing feedback in vector memory.
 7. **Stage-Targeted Long-Term Memory**: Storing task outputs with `sprint_id`, `task_id`, `stage`, and `agent` metadata, allowing downstream stages (e.g., `TESTING`) to fetch only necessary prerequisite outputs (e.g., `CODING` + `REQUIREMENTS`).
@@ -55,7 +55,7 @@ graph TD
 #### [MODIFY] [models.py](file:///c:/projects/GenAI_Repo/sdlc-skills-multi-agent-system/session/models.py)
 - **Task Model**:
   - `depends_on`: JSON array / comma-separated string of parent task titles/IDs.
-  - `stage`: Stage identifier (`REQUIREMENTS`, `DESIGN`, `CODING`, `TESTING`, `DOCUMENTATION`).
+- `stage`: Stage identifier (`REQUIREMENTS`, `DESIGN`, `CODING`, `TESTING`, `REVIEW`, `DOCUMENTATION`), defaulted from the assigned agent.
   - `cached_tokens`: Integer field tracking tokens saved via Gemini Context Caching.
   - `status`: Supported values: `PENDING`, `WAITING_DEPENDENCY`, `IN_PROGRESS`, `COMPLETED`, `REJECTED`, `FAILED`.
 - **MemoryRecord Model**:
@@ -83,19 +83,21 @@ graph TD
 ### 4. Progressive Skill Disclosure (`SkillToolset`) & Gemini Context Caching
 #### [MODIFY] [executor.py](file:///c:/projects/GenAI_Repo/sdlc-skills-multi-agent-system/workflow/executor.py) & [adk_runner.py](file:///c:/projects/GenAI_Repo/sdlc-skills-multi-agent-system/workflow/adk_runner.py)
 - **SkillToolset Integration**: Bind task-scoped `SkillToolset` to agents so full skill instructions are loaded dynamically via `load_skill` tool calls.
-- **Gemini Context Caching**: Configure `CachedContent` API for base prompt system instructions and skill toolsets. Extract `usage_metadata.cached_content_token_count` and accumulate `cached_tokens` per task.
+- **Gemini Context Caching**: When `ENABLE_CONTEXT_CACHE=true`, `workflow/context_cache.py` uses the installed `google-genai` `Client.caches.create` API and `GenerateContentConfig.cached_content` for sufficiently large instructions. It is deliberately best-effort and leaves execution uncached when disabled or unavailable. Since the ADK Agent also supplies `instruction`, this explicit path is disabled by default until the combination can be verified with credentials.
 
 ---
 
 ### 5. Parallel Tool & DAG Task Execution
 #### [MODIFY] [adk_runner.py](file:///c:/projects/GenAI_Repo/sdlc-skills-multi-agent-system/workflow/adk_runner.py)
-- **Concurrent Function Call Dispatcher**: Execute Gemini's native parallel function calls concurrently in Python worker threads.
+- **Concurrent Function Call Dispatcher**: The installed ADK 2.5.0 already handles multiple function calls from one model turn with `asyncio.create_task` and `asyncio.gather` in `google/adk/flows/llm_flows/functions.py`; the application does not add another dispatcher.
 - **Thread-Safe Event Queue**: Push thoughts, tool call starts, skill loads, tool results, and status updates into a thread-safe event queue.
 #### [MODIFY] [coordinator.py](file:///c:/projects/GenAI_Repo/sdlc-skills-multi-agent-system/agents/coordinator.py)
 - **`execute_sprint_dag()`**: Multithreaded execution using `ThreadPoolExecutor`:
   - Run all tasks with satisfied dependencies concurrently (`IN_PROGRESS`).
+  - A task is ready only when explicit dependencies are completed and every task in each prerequisite SDLC stage is completed. Same-stage tasks run in parallel.
+  - Explicit dependency titles are case/whitespace-insensitive and numeric task IDs are accepted. Unknown dependencies and cycles halt with a clear message rather than spinning.
   - Set unfulfilled dependent tasks to `WAITING_DEPENDENCY`.
-  - As parent tasks hit `COMPLETED`, unblock dependent tasks and launch them in parallel worker threads.
+  - As parent tasks hit `COMPLETED`, unblock dependent tasks and launch them in parallel worker threads. Worker sessions are thread-local and removed on completion; failures are isolated and marked `FAILED`.
 
 ---
 

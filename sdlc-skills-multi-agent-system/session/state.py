@@ -10,6 +10,8 @@ class TaskState(BaseModel):
     skills_needed: List[str] = Field(default_factory=list)
     output: Optional[str] = None
     sequence: int = 0
+    stage: str = "CODING"
+    depends_on: List[str] = Field(default_factory=list)
 
 class CodeFileState(BaseModel):
     id: Optional[int] = None

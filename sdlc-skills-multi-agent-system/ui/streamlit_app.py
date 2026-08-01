@@ -147,7 +147,8 @@ with st.sidebar:
     st.markdown("### 📊 System Telemetry Traces")
     if active_session.active_sprint_id:
         tasks = db.query(Task).filter(Task.sprint_id == selected_sprint_id).all()
-        # Compile real telemetry stats from persisted per-task        completed_tasks = [t for t in tasks if t.status == 'COMPLETED']
+        # Compile real telemetry stats from persisted per-task results.
+        completed_tasks = [t for t in tasks if t.status == 'COMPLETED']
         total_tokens = sum(t.total_tokens or 0 for t in completed_tasks)
         input_tokens = sum(t.input_tokens or 0 for t in completed_tasks)
         thoughts_tokens = sum(t.thoughts_tokens or 0 for t in completed_tasks)
@@ -260,20 +261,26 @@ else:
 
     with tab_board:
         # Action Buttons
-        col_exec, col_stat = st.columns([3, 7])
+        col_exec, col_full, col_stat = st.columns([2, 2, 6])
+        def live_event_handler(event_type, payload):
+            if event_type == "TEXT":
+                status_box.write(f"💬 {payload[:150]}...")
+            elif event_type == "TOOL_CALL":
+                status_box.write(f"🔧 **Tool Called:** `{payload.get('name')}` | Args: `{payload.get('args')}`")
+            elif event_type == "STATUS_CHANGE":
+                status_box.write(f"🔄 **Task Status:** `{payload.get('title')}` ➔ `{payload.get('status')}`")
         with col_exec:
             if st.button("⚡ Execute Ready DAG Tasks (Parallel)"):
                 status_box = st.status("⚡ Agent Execution Stream...", expanded=True)
-                def live_event_handler(event_type, payload):
-                    if event_type == "TEXT":
-                        status_box.write(f"💬 {payload[:150]}...")
-                    elif event_type == "TOOL_CALL":
-                        status_box.write(f"🔧 **Tool Called:** `{payload.get('name')}` | Args: `{payload.get('args')}`")
-                    elif event_type == "STATUS_CHANGE":
-                        status_box.write(f"🔄 **Task Status:** `{payload.get('title')}` ➔ `{payload.get('status')}`")
-
                 reply = coordinator.execute_next_pending_task(event_callback=live_event_handler)
                 status_box.update(label="✅ Execution Step Completed!", state="complete", expanded=False)
+                st.info(reply)
+                st.rerun()
+        with col_full:
+            if st.button("🚀 Run Full Sprint DAG"):
+                status_box = st.status("⚡ Full DAG Execution Stream...", expanded=True)
+                reply = coordinator.execute_sprint_dag(event_callback=live_event_handler)
+                status_box.update(label="✅ Full DAG Completed!", state="complete", expanded=False)
                 st.info(reply)
                 st.rerun()
         
@@ -326,7 +333,6 @@ else:
                     """,
                     unsafe_allow_html=True
                 )
-                
         with col_done:
             st.markdown("#### ✅ COMPLETED")
             completed_items = [t for t in tasks if t.status == 'COMPLETED']
@@ -334,6 +340,15 @@ else:
                 with st.expander(f"✔️ {item.title}"):
                     st.caption(f"Agent: `{item.agent}` | Stage: `{item.stage}` | Cached Tokens: `{item.cached_tokens or 0}`")
                     st.text_area("Result Output", value=item.output or "No output logged.", height=150, key=f"out_{item.id}")
+
+        failed_items = [t for t in tasks if t.status in ('FAILED', 'REJECTED')]
+        if failed_items:
+            st.markdown("#### ❌ FAILED / REJECTED")
+            for item in failed_items:
+                st.markdown(
+                    f"<div style='background: rgba(214, 48, 49, 0.1); border-left: 5px solid #d63031; border-radius: 8px; padding: 10px; margin-bottom: 10px;'><b>{item.title}</b><br/><span class='badge badge-progress'>{item.status}</span><p style='font-size:0.8rem;'>{item.output or ''}</p></div>",
+                    unsafe_allow_html=True,
+                )
                     
     with tab_memory:
         st.markdown("### 🧠 Long-Term memory & Decisions")

@@ -3,13 +3,18 @@ from datetime import datetime
 from typing import List, Optional
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker, scoped_session
+from sqlalchemy.pool import StaticPool
 from config import DATABASE_URL
 from session.models import Base, Sprint, Task, CodeFile, MemoryRecord, ApprovalRequest
 from session.state import SprintSessionState, TaskState, CodeFileState
+from workflow.stages import default_stage_for_agent
 
 class SessionManager:
     def __init__(self, db_url: str = DATABASE_URL):
-        self.engine = create_engine(db_url, connect_args={"check_same_thread": False})
+        engine_kwargs: dict = {"connect_args": {"check_same_thread": False}}
+        if db_url in ("sqlite:///:memory:", "sqlite://"):
+            engine_kwargs["poolclass"] = StaticPool
+        self.engine = create_engine(db_url, **engine_kwargs)
         Base.metadata.create_all(self.engine)
         self._run_lightweight_migrations()
         self.session_factory = sessionmaker(bind=self.engine)
@@ -80,6 +85,10 @@ class SessionManager:
         tasks_state = []
         for t in sorted(sprint.tasks, key=lambda x: x.sequence):
             skills = [s.strip() for s in t.skills_needed.split(",")] if t.skills_needed else []
+            try:
+                depends_on = json.loads(t.depends_on) if t.depends_on and t.depends_on.strip().startswith("[") else ([x.strip() for x in t.depends_on.split(",") if x.strip()] if t.depends_on else [])
+            except (TypeError, ValueError):
+                depends_on = [x.strip() for x in (t.depends_on or "").split(",") if x.strip()]
             tasks_state.append(TaskState(
                 id=t.id,
                 title=t.title,
@@ -88,7 +97,9 @@ class SessionManager:
                 status=t.status,
                 skills_needed=skills,
                 output=t.output,
-                sequence=t.sequence
+                sequence=t.sequence,
+                stage=t.stage or default_stage_for_agent(t.agent),
+                depends_on=depends_on
             ))
 
         # Load files
@@ -134,7 +145,7 @@ class SessionManager:
             description=description,
             agent=agent,
             status='PENDING',
-            stage=stage,
+            stage=stage or default_stage_for_agent(agent),
             depends_on=deps_str,
             skills_needed=skills_str,
             sequence=sequence
