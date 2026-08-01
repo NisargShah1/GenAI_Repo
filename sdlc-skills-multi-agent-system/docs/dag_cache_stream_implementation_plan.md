@@ -6,7 +6,7 @@ This plan consolidates all architectural enhancements:
 3. **Real-Time Streamlit UI & Live Streaming**: Live task status board (`PENDING`, `WAITING_DEPENDENCY`, `IN_PROGRESS`, `COMPLETED`, `REJECTED`) and real-time streaming of agent thoughts, tool calls, and skill activations (`st.status`).
 4. **Gemini Context Caching & Token Savings Telemetry**: ADK-native, session-aware Gemini context caching enabled by default through the `ENABLE_CONTEXT_CACHE` flag. ADK caches the reusable request prefix (system instruction, tools, and accumulated prior session contents) after the previous prompt reaches Gemini's model-specific minimum, then removes that prefix from later requests while retaining the new task prompt. The configured threshold is 2,048 tokens, with a 30-minute TTL and up to 10 cache reuses. `cached_tokens` comes from ADK/Gemini `usage_metadata.cached_content_token_count`; short or single-turn sessions remain uncached, and the flag can disable the feature. Cache reuse applies across turns using the same agent instruction/tools configuration; switching task roles may require a new compatible cache prefix.
 5. **Progressive Skill Disclosure (`SkillToolset`)**: Exposing task-scoped skills via `SkillToolset` so agents load full skill instructions on-demand via `load_skill` tool calls.
-6. **Human-in-the-Loop Feedback Persistence & Tool Guarding**: Storing rejection feedback in `ApprovalRequest` and `MemoryRecord`, returning feedback directly to agents on tool rejection, and indexing feedback in vector memory.
+6. **Human-in-the-Loop Feedback Persistence & Tool Guarding**: Human approval is required for `write_file` by default; the configurable `APPROVAL_REQUIRED_TOOLS` setting can add other tools. Ungated tools execute directly. Rejection feedback is stored in `ApprovalRequest` and `MemoryRecord`, returned directly to agents on tool rejection, and indexed in vector memory.
 7. **Stage-Targeted Long-Term Memory**: Storing task outputs with `sprint_id`, `task_id`, `stage`, and `agent` metadata, allowing downstream stages (e.g., `TESTING`) to fetch only necessary prerequisite outputs (e.g., `CODING` + `REQUIREMENTS`).
 
 ---
@@ -67,6 +67,7 @@ graph TD
 
 ### 2. Human-in-the-Loop Feedback & Guarding
 #### [MODIFY] [approval.py](file:///c:/projects/GenAI_Repo/sdlc-skills-multi-agent-system/tools/approval.py)
+- **Approval policy**: `write_file` is the only approval-gated tool by default. `execute_command`, `git_commit`, and `delete_file` execute directly without creating an `ApprovalRequest`. Set the comma-separated `APPROVAL_REQUIRED_TOOLS` environment variable to add or replace gated tools.
 - On tool rejection, return structured message containing user feedback: `"REJECTED: User rejected this action. Feedback: {req.feedback}"`.
 #### [MODIFY] [session_manager.py](file:///c:/projects/GenAI_Repo/sdlc-skills-multi-agent-system/session/session_manager.py) & [memory_manager.py](file:///c:/projects/GenAI_Repo/sdlc-skills-multi-agent-system/memory/memory_manager.py)
 - Automatically write rejection feedback into `MemoryRecord` (`type='feedback'`) and vector memory for semantic retrieval across sprints.
@@ -106,6 +107,7 @@ graph TD
 - **Live Status Board**: Render a real-time DAG task grid showing state badges (`IN_PROGRESS` 🟡, `WAITING_DEPENDENCY` ⏳, `COMPLETED` ✅, `REJECTED` ❌).
 - **Live Event Streamer**: Display streaming thoughts, tool calls, and skill activations dynamically in `st.status` expanders.
 - **Token Savings Dashboard**: Display total tokens saved via Gemini Context Caching.
+- **Full-width execution streaming**: Action buttons select either execution mode inside the button row; the background coordinator run, queued event stream, live board, and final response render below the row at full page width.
 
 ---
 

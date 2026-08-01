@@ -1,6 +1,7 @@
 import json
 import logging
 from typing import Tuple
+from config import APPROVAL_REQUIRED_TOOLS
 from session import active_session
 from session.models import ApprovalRequest
 
@@ -12,6 +13,9 @@ def check_approval(tool_name: str, arguments: dict) -> Tuple[bool, str]:
     Returns:
         (is_approved, status_message)
     """
+    if tool_name not in APPROVAL_REQUIRED_TOOLS:
+        return True, "APPROVED"
+
     sprint_id = active_session.active_sprint_id
     sm = active_session.session_manager
     

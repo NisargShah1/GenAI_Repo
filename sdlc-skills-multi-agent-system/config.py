@@ -42,6 +42,11 @@ GOOGLE_APPLICATION_CREDENTIALS = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
 # Optional API-key fallback (only used when Vertex AI is explicitly disabled).
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ENABLE_CONTEXT_CACHE = _is_truthy(os.getenv("ENABLE_CONTEXT_CACHE", "true"))
+APPROVAL_REQUIRED_TOOLS = frozenset(
+    tool.strip()
+    for tool in os.getenv("APPROVAL_REQUIRED_TOOLS", "write_file").split(",")
+    if tool.strip()
+)
 
 if USE_VERTEX_AI:
     # Propagate the resolved settings so libraries that read the environment

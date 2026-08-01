@@ -431,26 +431,23 @@ else:
     with tab_board:
         # Action Buttons
         col_exec, col_full, col_stat = st.columns([2, 2, 6])
+        run_action = None
         with col_exec:
             if st.button("⚡ Execute Ready DAG Tasks (Parallel)"):
-                reply = run_with_live_updates(
-                    coordinator,
-                    session_manager,
-                    sprint_id,
-                    coordinator.execute_next_pending_task,
-                )
-                st.info(reply)
-                st.rerun()
+                run_action = coordinator.execute_next_pending_task
         with col_full:
             if st.button("🚀 Run Full Sprint DAG"):
-                reply = run_with_live_updates(
-                    coordinator,
-                    session_manager,
-                    sprint_id,
-                    coordinator.execute_sprint_dag,
-                )
-                st.info(reply)
-                st.rerun()
+                run_action = coordinator.execute_sprint_dag
+
+        if run_action is not None:
+            reply = run_with_live_updates(
+                coordinator,
+                session_manager,
+                sprint_id,
+                run_action,
+            )
+            st.info(reply)
+            st.rerun()
         
         render_task_board(st.container(), session_manager, sprint_id, interactive=True)
                     
