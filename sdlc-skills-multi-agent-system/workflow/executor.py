@@ -3,13 +3,11 @@ import time
 from typing import List, Optional, Callable
 from google.adk import Agent
 from google.adk.tools.skill_toolset import SkillToolset
-from google.genai import types
 from config import PRO_MODEL, FLASH_MODEL
 from skills.registry import get_skill
 from session.session_manager import SessionManager
 from memory.memory_manager import MemoryManager
 from workflow.adk_runner import run_agent_with_usage
-from workflow.context_cache import cached_content_name
 
 # Import tools
 from tools.filesystem_tool import read_file, write_file, delete_file
@@ -143,16 +141,11 @@ class Executor:
         if active_skills:
             tools.insert(0, SkillToolset(skills=active_skills))
 
-        cache_name = cached_content_name(model_name, system_instruction)
-        generate_config = None
-        if cache_name:
-            generate_config = types.GenerateContentConfig(cached_content=cache_name)
         adk_agent = Agent(
             name=task.agent,
             model=model_name,
             instruction=system_instruction,
             tools=tools,
-            generate_content_config=generate_config,
         )
 
         # 5. Retrieve Stage-Targeted Context

@@ -2,6 +2,7 @@ import pytest
 from session.session_manager import SessionManager
 from memory.memory_manager import MemoryManager
 from workflow.adk_runner import TokenUsage
+import workflow.adk_runner as adk_runner
 from agents.coordinator import Coordinator
 from session import active_session
 from session.models import Task
@@ -22,6 +23,21 @@ def test_token_usage_cached_tokens():
     assert usage.output_tokens == 20
     assert usage.cached_tokens == 80
     assert usage.total_tokens == 170
+
+
+def test_adk_runner_context_cache_config_follows_flag(monkeypatch):
+    agent = adk_runner.Agent(name="cache_test", model="gemini-2.5-flash", instruction="test")
+
+    monkeypatch.setattr(adk_runner, "ENABLE_CONTEXT_CACHE", True)
+    enabled_manager = adk_runner.ADKRunnerManager()
+    enabled_runner = enabled_manager._get_runner(agent)
+    assert enabled_runner.context_cache_config is not None
+    assert enabled_runner.context_cache_config.min_tokens == 2048
+
+    monkeypatch.setattr(adk_runner, "ENABLE_CONTEXT_CACHE", False)
+    disabled_manager = adk_runner.ADKRunnerManager()
+    disabled_runner = disabled_manager._get_runner(agent)
+    assert disabled_runner.context_cache_config is None
 
 def test_stage_targeted_memory():
     sm = SessionManager("sqlite:///:memory:")
