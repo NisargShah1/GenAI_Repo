@@ -15,9 +15,15 @@ An autonomous AI Agent built with **Google Agent Development Kit (ADK)** and the
   - `list_directory`: Explore project tree structures.
 - **Google / Live Web Search**:
   - `google_web_search`: Live search tool providing web snippets, titles, and reference links.
+- **Neo4j Knowledge Graph**:
+  - Index any local folder from the UI; folders and files become `:Directory`/`:File` nodes with metadata (absolute path, parent directory, indexed root, extension, size, modified time, line count) and text files are split into `:Chunk` nodes with line ranges.
+  - Questions are matched against chunk content, file paths, and directory names; the best excerpts are injected into the LLM prompt as extra context.
+  - `search_knowledge_graph` / `list_knowledge_graph_folders` also let the agent query the graph itself.
 - **Interactive Streamlit Web UI**:
   - Real-time Ollama status monitor and model switcher.
   - Step-by-step tool execution accordions with input arguments & output JSON data.
+  - Neo4j panel to index/remove folders and view graph stats.
+  - Per-question "Knowledge Graph Context" panel showing the retrieved files, paths, directories, line ranges, match reason, score, and the exact text handed to the LLM.
   - Quick action prompt starters.
 
 ---
@@ -31,7 +37,11 @@ User -> Streamlit Web UI (app.py)
                       ├── LiteLLM Adapter -> Ollama (qwen3.5:2b @ localhost:11434)
                       └── Active Tools:
                             ├── System Tools (read, find, search_and_count, list)
-                            └── Web Search (Google / DuckDuckGo live search)
+                            ├── Web Search (Google / DuckDuckGo live search)
+                            └── Knowledge Graph (search_knowledge_graph, list_knowledge_graph_folders)
+          └── Knowledge Graph retrieval (knowledge_graph/retrieval.py)
+                └── Neo4j (bolt://localhost:7687)
+                      Directory -[:CONTAINS]-> Directory/File, Chunk -[:PART_OF]-> File
 ```
 
 ---
@@ -62,13 +72,42 @@ Copy `.env.example` to `.env`:
 ```bash
 cp .env.example .env
 ```
-Settings include `OLLAMA_BASE_URL` (`http://localhost:11434`), `DEFAULT_OLLAMA_MODEL` (`ollama_chat/qwen3.5:2b`), and optional `GEMINI_API_KEY`.
+Settings include `OLLAMA_BASE_URL` (`http://localhost:11434`), `DEFAULT_OLLAMA_MODEL` (`ollama_chat/qwen3.5:2b`), optional `GEMINI_API_KEY`, and the Neo4j connection (`NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`).
 
-### 4. Run the Streamlit Application
+### 4. Start Neo4j (for the knowledge graph)
+Any Neo4j 5.x instance works (Desktop, Aura, or Docker):
+```bash
+docker run -d --name devthrong-neo4j -p 7474:7474 -p 7687:7687 \
+  -e NEO4J_AUTH=neo4j/password neo4j:5.26
+```
+The app creates its own constraints and full-text indexes on first use. Without Neo4j the app still runs; the graph panel simply reports it is offline.
+
+### 5. Run the Streamlit Application
 ```bash
 streamlit run app.py
 ```
 Open your browser at `http://localhost:8501`.
+
+---
+
+## 🕸️ Knowledge Graph Workflow
+
+1. In the sidebar, open **🕸️ Knowledge Graph (Neo4j)** and check the connection badge.
+2. Enter a folder path and press **➕ Index Folder**. The tree is walked (skipping `.git`, `node_modules`, binaries, oversized files) and stored as:
+
+```
+(:Directory {path, name, parent_path, root, depth, is_root})
+    -[:CONTAINS]-> (:Directory)
+    -[:CONTAINS]-> (:File {path, name, extension, directory, root, relative_path,
+                           size_bytes, modified_at, num_lines})
+(:Chunk {id, file_path, directory, root, chunk_index, start_line, end_line, text})
+    -[:PART_OF]-> (:File)
+(:Chunk) -[:NEXT_CHUNK]-> (:Chunk)
+```
+
+3. Ask a question. Relevance mixes three signals — full-text match on chunk text, full-text match on file path/name, and directory-name match — so a question about a folder or file pulls context from that folder even when the wording is not in the file body.
+4. The **Knowledge Graph Context** panel above each answer lists the retrieved files, their directory and indexed root, line ranges, why they matched, their score, and the exact excerpts appended to the prompt.
+5. Indexed folders can be re-indexed (idempotent `MERGE`) or removed with the 🗑️ button.
 
 ---
 
@@ -81,6 +120,8 @@ Open your browser at `http://localhost:8501`.
 | `search_and_count` | `query`, `directory="."`, `file_pattern="*"`, `is_regex=False` | Search file contents and return match counts & snippets. |
 | `list_directory` | `directory="."`, `max_depth=2` | List files and folders with size and counts. |
 | `google_web_search` | `query`, `max_results=5` | Live web search returning titles, snippets, and URLs. |
+| `search_knowledge_graph` | `query`, `directory=""`, `max_results=5` | Search indexed folders in Neo4j; returns excerpts with path, directory, and line metadata. |
+| `list_knowledge_graph_folders` | — | List indexed roots with file/folder counts and graph totals. |
 
 ---
 
@@ -97,8 +138,14 @@ Google_ADK_Local_Agent/
 │   ├── __init__.py
 │   ├── adk_agent.py          # ADK Agent definition & tool binding
 │   └── runner.py             # Execution coordinator & tool-calling loop
+├── knowledge_graph/
+│   ├── __init__.py
+│   ├── store.py               # Neo4j driver, schema, Cypher queries
+│   ├── ingestion.py           # Folder walk -> Directory/File/Chunk nodes
+│   └── retrieval.py           # Query -> ranked excerpts + prompt context
 └── tools/
     ├── __init__.py
     ├── system_tools.py       # Read, Find, Search & Count tools
-    └── web_search_tools.py   # Google Web Search tool
+    ├── web_search_tools.py   # Google Web Search tool
+    └── knowledge_graph_tools.py  # Graph search tools for the agent
 ```

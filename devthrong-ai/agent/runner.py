@@ -25,10 +25,12 @@ class AgentRunner:
         model_name: Optional[str] = None,
         workspace_dir: Optional[str] = None,
         system_instruction: Optional[str] = None,
+        extra_context: Optional[str] = None,
     ):
         self.model_name = model_name or config.DEFAULT_OLLAMA_MODEL
         self.workspace_dir = workspace_dir or config.DEFAULT_WORKSPACE_DIR
         self.system_instruction = system_instruction or AGENT_SYSTEM_INSTRUCTION
+        self.extra_context = extra_context
         self.tools_map: Dict[str, Callable] = {
             tool.__name__: tool for tool in get_available_tools()
         }
@@ -359,13 +361,15 @@ class AgentRunner:
         self,
         messages: List[Dict[str, str]],
         max_iterations: int = 15,
+        extra_context: Optional[str] = None,
     ) -> Generator[AgentEvent, None, str]:
         """
         Execute a multi-step reasoning/tool-use turn.
 
         Multiple independent tool calls returned by one model response are
         executed concurrently, while their results are returned to the model
-        in the original tool-call order.
+        in the original tool-call order. `extra_context` (for example knowledge
+        graph excerpts) is prepended as an extra system message.
         """
         import litellm
 
@@ -375,6 +379,11 @@ class AgentRunner:
         conversation: List[Dict[str, Any]] = [
             {"role": "system", "content": self.system_instruction}
         ]
+
+        retrieved_context = extra_context or self.extra_context
+        if retrieved_context:
+            conversation.append({"role": "system", "content": retrieved_context})
+
         conversation.extend(messages)
 
         yield AgentEvent(

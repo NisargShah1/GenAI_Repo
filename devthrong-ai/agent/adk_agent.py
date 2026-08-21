@@ -13,6 +13,10 @@ from tools.system_tools import (
     edit_file,
 )
 from tools.web_search_tools import google_web_search
+from tools.knowledge_graph_tools import (
+    search_knowledge_graph,
+    list_knowledge_graph_folders,
+)
 
 
 # Keep this instruction deliberately small: tool descriptions carry the details.
@@ -21,6 +25,9 @@ Use the most specific available tool. Never invent or concatenate tool names.
 File routing: read_file=read content; find_files=find by filename; list_directory=list folders/files;
 search_and_count=exact content search; fuzzy_search_content=fuzzy content search;
 write_file=create new file; edit_file=targeted existing-file edit; update_file=whole/larger replacement.
+Knowledge graph: search_knowledge_graph=semantic/keyword lookup over folders the user indexed in Neo4j;
+list_knowledge_graph_folders=see which folders are indexed. Use them when a question refers to indexed
+folders or files, and cite the returned paths.
 Call multiple tools separately when needed. Inspect before editing when location/content is unclear.
 Return concise, accurate Markdown.
 """.strip()
@@ -38,6 +45,8 @@ def get_available_tools() -> List[Callable]:
         edit_file,
         update_file,
         google_web_search,
+        search_knowledge_graph,
+        list_knowledge_graph_folders,
     ]
 
 
