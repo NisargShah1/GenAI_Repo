@@ -359,6 +359,55 @@ class AgentRunner:
         return current
 
     @staticmethod
+    def _truncate_tool_content(content: str, limit: Optional[int] = None) -> str:
+        """
+        Bound a tool-result payload so oversized outputs cannot blow past the
+        model context window (which makes Ollama prune the user query).
+        """
+        max_chars = limit or config.MAX_TOOL_RESULT_CHARS
+        if len(content) <= max_chars:
+            return content
+        return (
+            content[:max_chars]
+            + f"\n...[truncated {len(content) - max_chars} characters]"
+        )
+
+    @staticmethod
+    def _is_lost_user_query_error(error: Exception) -> bool:
+        """
+        Detect Ollama's "no user query found in messages" failure, raised by
+        qwen3.x chat templates when server-side pruning drops the user query.
+        """
+        return "no user query found" in str(error).lower()
+
+    def _compact_conversation(
+        self,
+        conversation: List[Dict[str, Any]],
+        tool_limit: int,
+    ) -> List[Dict[str, Any]]:
+        """
+        Shrink conversation history so it fits the context window: truncate
+        tool results harder and keep only system messages plus the turns from
+        the last user query onward.
+        """
+        last_user_index = -1
+        for index, message in enumerate(conversation):
+            if message.get("role") == "user":
+                last_user_index = index
+
+        compacted: List[Dict[str, Any]] = []
+        for index, message in enumerate(conversation):
+            role = message.get("role")
+            if role == "system" or index >= last_user_index:
+                if role == "tool":
+                    message = dict(message)
+                    message["content"] = self._truncate_tool_content(
+                        message.get("content", ""), tool_limit
+                    )
+                compacted.append(message)
+        return compacted
+
+    @staticmethod
     def _normalize_tool_call_id(
         raw_id: Optional[str],
         index: int,
@@ -431,7 +480,13 @@ class AgentRunner:
         if retrieved_context:
             conversation.append({"role": "system", "content": retrieved_context})
 
-        conversation.extend(messages)
+        for message in messages:
+            if message.get("role") == "tool":
+                message = dict(message)
+                message["content"] = self._truncate_tool_content(
+                    message.get("content", "")
+                )
+            conversation.append(message)
 
         yield AgentEvent(
             type="status",
@@ -440,23 +495,28 @@ class AgentRunner:
 
         final_response = ""
         iteration = 0
+        compaction_retries = 0
+        is_ollama = "ollama" in self.model_name.lower()
 
         while iteration < max_iterations:
             iteration += 1
 
             try:
+                completion_kwargs: Dict[str, Any] = {}
+                if is_ollama:
+                    completion_kwargs["api_base"] = config.OLLAMA_BASE_URL
+                    # Ollama defaults to a small context window and silently
+                    # prunes messages (including the user query) beyond it.
+                    completion_kwargs["num_ctx"] = config.OLLAMA_NUM_CTX
+
                 response_stream = litellm.completion(
                     model=self.model_name,
                     messages=conversation,
                     tools=self.tool_schemas or None,
                     tool_choice="auto" if self.tool_schemas else None,
-                    api_base=(
-                        config.OLLAMA_BASE_URL
-                        if "ollama" in self.model_name.lower()
-                        else None
-                    ),
                     temperature=0.2,
                     stream=True,
+                    **completion_kwargs,
                 )
 
                 tool_calls_dict: Dict[int, Dict[str, Any]] = {}
@@ -732,9 +792,11 @@ class AgentRunner:
                                 "role": "tool",
                                 "tool_call_id": tool_item["id"],
                                 "name": tool_item["name"],
-                                "content": json.dumps(
-                                    tool_result,
-                                    ensure_ascii=False,
+                                "content": self._truncate_tool_content(
+                                    json.dumps(
+                                        tool_result,
+                                        ensure_ascii=False,
+                                    )
                                 ),
                             }
                         )
@@ -756,6 +818,21 @@ class AgentRunner:
                 if not final_text and accumulated_content:
                     final_text = accumulated_content.strip()
 
+                # Goal loop: an empty response is not a completed goal.
+                # Nudge the model to continue working instead of stopping.
+                if not final_text:
+                    conversation.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "You returned an empty response. Continue "
+                                "working toward the goal: call the next tool "
+                                "you need, or give the final answer."
+                            ),
+                        }
+                    )
+                    continue
+
                 final_response = final_text
                 yield AgentEvent(
                     type="final_answer",
@@ -764,6 +841,26 @@ class AgentRunner:
                 return final_response
 
             except Exception as e:
+                # Ollama pruned the conversation past its context window and
+                # lost the user query. Compact the history and retry instead
+                # of failing the whole turn.
+                if self._is_lost_user_query_error(e) and compaction_retries < 2:
+                    compaction_retries += 1
+                    iteration -= 1  # Retry does not consume an iteration.
+                    tool_limit = 2_000 if compaction_retries == 1 else 500
+                    conversation = self._compact_conversation(
+                        conversation, tool_limit
+                    )
+                    yield AgentEvent(
+                        type="status",
+                        data=(
+                            "Conversation exceeded the model context window; "
+                            "compacting history and retrying "
+                            f"(attempt {compaction_retries}/2)..."
+                        ),
+                    )
+                    continue
+
                 error_msg = f"Agent execution error: {str(e)}"
                 yield AgentEvent(type="error", data=error_msg)
                 return error_msg

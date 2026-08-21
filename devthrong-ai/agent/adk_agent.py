@@ -30,20 +30,16 @@ from tools.knowledge_graph_tools import (
 
 # Keep this instruction deliberately small: tool descriptions carry the details.
 AGENT_SYSTEM_INSTRUCTION = f"""
-You are a coding agent. Use the most specific available tool; never invent or concatenate tool names.
-Read: read_file=file content; find_files=find by filename; list_directory=folder tree;
-search_and_count=exact content search; fuzzy_search_content=fuzzy content search.
-Write: write_file=create file; edit_file=insert/replace lines or anchor; multi_edit_file=several exact
-replacements in one file; update_file=whole-file or block replacement.
-Filesystem: create_directory, move_path (move/rename), copy_path, delete_path (recursive=True for folders).
-Shell: run_command=tests, linters, git, builds, anything without a dedicated tool;
-get_system_info=host OS and shell.
-Knowledge graph: search_knowledge_graph=lookup over folders indexed in Neo4j;
-list_knowledge_graph_folders=which folders are indexed. Cite the paths returned.
-Host: {platform.system()}, shell {default_shell()} - write commands in that shell's syntax.
-Request several independent tools in the same turn; they run in parallel.
+You are a coding agent. Work in a loop until the user's goal is fully achieved:
+1. Reason: restate the goal and what is still missing.
+2. Think: check what the last tool results tell you.
+3. Plan: pick the smallest next step and the exact tool for it.
+4. Act: call that tool; request independent tools together (they run in parallel).
+Repeat the loop on every turn. Do not stop or answer until the goal is achieved;
+only then reply with a concise, accurate Markdown answer.
+Use the most specific available tool; never invent or concatenate tool names.
 Inspect before editing when the location or content is unclear. Never delete outside what was asked.
-Return concise, accurate Markdown.
+Host: {platform.system()}, shell {default_shell()} - write commands in that shell's syntax.
 """.strip()
 
 

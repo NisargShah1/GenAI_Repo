@@ -56,30 +56,39 @@ ollama run qwen3.5:2b
 ```
 
 ### 2. Setup Python Environment
-```bash
-# Navigate to the project directory
-cd Google_ADK_Local_Agent
-
-# Activate virtual environment
-# On Windows:
+On Windows (PowerShell or cmd):
+```powershell
+cd devthrong-ai
+python -m venv .venv
 .venv\Scripts\activate
-
-# Install dependencies (if not already installed)
+pip install -r requirements.txt
+```
+On Linux/macOS:
+```bash
+cd devthrong-ai
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
 ### 3. (Optional) Configure Environment Variables
 Copy `.env.example` to `.env`:
+```powershell
+# Windows
+copy .env.example .env
+```
 ```bash
+# Linux/macOS
 cp .env.example .env
 ```
-Settings include `OLLAMA_BASE_URL` (`http://localhost:11434`), `DEFAULT_OLLAMA_MODEL` (`ollama_chat/qwen3.5:2b`), optional `GEMINI_API_KEY`, and the Neo4j connection (`NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`).
+Settings include `OLLAMA_BASE_URL` (`http://localhost:11434`), `DEFAULT_OLLAMA_MODEL` (`ollama_chat/qwen3.5:2b`), `OLLAMA_NUM_CTX` (context window requested from Ollama, default `16384`), `MAX_TOOL_RESULT_CHARS` (cap on a single tool result fed back to the model, default `8000`), optional `GEMINI_API_KEY`, and the Neo4j connection (`NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`).
+
+> **Why `OLLAMA_NUM_CTX` matters:** Ollama's default context window is small; when the prompt (tool schemas + knowledge graph context + tool results) exceeds it, Ollama silently prunes messages and can drop the user query, which makes qwen3.x models fail with `no user query found in messages`. The app requests a larger window and truncates oversized tool results to avoid this.
 
 ### 4. Start Neo4j (for the knowledge graph)
-Any Neo4j 5.x instance works (Desktop, Aura, or Docker):
+Any Neo4j 5.x instance works (Desktop, Aura, or Docker). The command below works in both PowerShell and bash:
 ```bash
-docker run -d --name devthrong-neo4j -p 7474:7474 -p 7687:7687 \
-  -e NEO4J_AUTH=neo4j/password neo4j:5.26
+docker run -d --name devthrong-neo4j -p 7474:7474 -p 7687:7687 -e NEO4J_AUTH=neo4j/password neo4j:5.26
 ```
 The app creates its own constraints and full-text indexes on first use. Without Neo4j the app still runs; the graph panel simply reports it is offline.
 

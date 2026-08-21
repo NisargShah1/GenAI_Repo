@@ -14,6 +14,17 @@ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 DEFAULT_OLLAMA_MODEL = os.getenv("DEFAULT_OLLAMA_MODEL", "ollama_chat/qwen3.8")
 OLLAMA_RAW_MODEL_NAME = os.getenv("OLLAMA_RAW_MODEL_NAME", "qwen3.8")
 
+# Context window requested from Ollama. Ollama's default (4096) is too small
+# for tool schemas + knowledge graph context + tool results; when the prompt
+# exceeds it, Ollama prunes messages server-side and can drop the user query,
+# which makes qwen3.x chat templates fail with
+# "no user query found in messages".
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", 16384))
+
+# Upper bound on a single tool result fed back to the model, keeping the
+# conversation within the model context window.
+MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", 8_000))
+
 # Google Gemini fallback settings (optional)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", ""))
 DEFAULT_GEMINI_MODEL = os.getenv("DEFAULT_GEMINI_MODEL", "gemini-2.5-flash")
