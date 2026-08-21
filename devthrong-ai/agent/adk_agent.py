@@ -1,4 +1,5 @@
 import inspect
+import platform
 from typing import List, Callable, Dict, Any, Optional
 
 import config
@@ -11,6 +12,14 @@ from tools.system_tools import (
     write_file,
     update_file,
     edit_file,
+    multi_edit_file,
+    create_directory,
+    delete_path,
+    move_path,
+    copy_path,
+    get_system_info,
+    run_command,
+    default_shell,
 )
 from tools.web_search_tools import google_web_search
 from tools.knowledge_graph_tools import (
@@ -20,15 +29,20 @@ from tools.knowledge_graph_tools import (
 
 
 # Keep this instruction deliberately small: tool descriptions carry the details.
-AGENT_SYSTEM_INSTRUCTION = """
-Use the most specific available tool. Never invent or concatenate tool names.
-File routing: read_file=read content; find_files=find by filename; list_directory=list folders/files;
-search_and_count=exact content search; fuzzy_search_content=fuzzy content search;
-write_file=create new file; edit_file=targeted existing-file edit; update_file=whole/larger replacement.
-Knowledge graph: search_knowledge_graph=semantic/keyword lookup over folders the user indexed in Neo4j;
-list_knowledge_graph_folders=see which folders are indexed. Use them when a question refers to indexed
-folders or files, and cite the returned paths.
-Call multiple tools separately when needed. Inspect before editing when location/content is unclear.
+AGENT_SYSTEM_INSTRUCTION = f"""
+You are a coding agent. Use the most specific available tool; never invent or concatenate tool names.
+Read: read_file=file content; find_files=find by filename; list_directory=folder tree;
+search_and_count=exact content search; fuzzy_search_content=fuzzy content search.
+Write: write_file=create file; edit_file=insert/replace lines or anchor; multi_edit_file=several exact
+replacements in one file; update_file=whole-file or block replacement.
+Filesystem: create_directory, move_path (move/rename), copy_path, delete_path (recursive=True for folders).
+Shell: run_command=tests, linters, git, builds, anything without a dedicated tool;
+get_system_info=host OS and shell.
+Knowledge graph: search_knowledge_graph=lookup over folders indexed in Neo4j;
+list_knowledge_graph_folders=which folders are indexed. Cite the paths returned.
+Host: {platform.system()}, shell {default_shell()} - write commands in that shell's syntax.
+Request several independent tools in the same turn; they run in parallel.
+Inspect before editing when the location or content is unclear. Never delete outside what was asked.
 Return concise, accurate Markdown.
 """.strip()
 
@@ -43,7 +57,14 @@ def get_available_tools() -> List[Callable]:
         fuzzy_search_content,
         write_file,
         edit_file,
+        multi_edit_file,
         update_file,
+        create_directory,
+        move_path,
+        copy_path,
+        delete_path,
+        run_command,
+        get_system_info,
         google_web_search,
         search_knowledge_graph,
         list_knowledge_graph_folders,

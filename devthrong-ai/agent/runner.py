@@ -131,6 +131,32 @@ class AgentRunner:
         return "string"
 
     @staticmethod
+    def _python_type_to_json_schema(annotation: Any) -> Dict[str, Any]:
+        """
+        Build a JSON-schema fragment for an annotation, including the element
+        type of list parameters so models know what to put in an array.
+        """
+        json_type = AgentRunner._python_type_to_json_type(annotation)
+        schema: Dict[str, Any] = {"type": json_type}
+
+        if json_type != "array":
+            return schema
+
+        inner = annotation
+        if get_origin(inner) is Union:
+            non_none = [arg for arg in get_args(inner) if arg is not type(None)]
+            if len(non_none) == 1:
+                inner = non_none[0]
+
+        item_args = get_args(inner)
+        schema["items"] = (
+            {"type": AgentRunner._python_type_to_json_type(item_args[0])}
+            if item_args
+            else {"type": "string"}
+        )
+        return schema
+
+    @staticmethod
     def _extract_param_docs(doc: str, sig: inspect.Signature) -> Dict[str, str]:
         """
         Extract simple `param: description` entries from tool docstrings.
@@ -143,7 +169,23 @@ class AgentRunner:
         for raw_line in doc.splitlines():
             line = raw_line.strip()
 
-            if not line or line in {"Args:", "Returns:"}:
+            if not line:
+                continue
+
+            # Section headers end the previous parameter description.
+            if line.rstrip(":") in {
+                "Args",
+                "Arguments",
+                "Params",
+                "Parameters",
+                "Returns",
+                "Return",
+                "Raises",
+                "Example",
+                "Examples",
+                "Notes",
+            }:
+                current_param = None
                 continue
 
             # Ignore section bullets such as operation values.
@@ -190,15 +232,20 @@ class AgentRunner:
                 ):
                     continue
 
-                properties[param_name] = {
-                    "type": self._python_type_to_json_type(param.annotation),
-                    "description": param_docs.get(
-                        param_name, f"Parameter `{param_name}`."
-                    ),
-                }
+                param_schema = self._python_type_to_json_schema(param.annotation)
+                param_schema["description"] = param_docs.get(
+                    param_name, f"Parameter `{param_name}`."
+                )
 
                 if param.default is inspect.Parameter.empty:
                     required.append(param_name)
+                elif (
+                    param.default is not None
+                    and "default" not in param_schema["description"].lower()
+                ):
+                    param_schema["description"] += f" Default: {param.default!r}."
+
+                properties[param_name] = param_schema
 
             schemas.append(
                 {

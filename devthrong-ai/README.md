@@ -36,7 +36,8 @@ User -> Streamlit Web UI (app.py)
                 └── Google ADK Agent (agent/adk_agent.py)
                       ├── LiteLLM Adapter -> Ollama (qwen3.5:2b @ localhost:11434)
                       └── Active Tools:
-                            ├── System Tools (read, find, search_and_count, list)
+                            ├── System Tools (read/search, write/edit, create/move/copy/delete)
+                            ├── Shell (run_command, OS-detected: PowerShell/cmd on Windows, bash elsewhere)
                             ├── Web Search (Google / DuckDuckGo live search)
                             └── Knowledge Graph (search_knowledge_graph, list_knowledge_graph_folders)
           └── Knowledge Graph retrieval (knowledge_graph/retrieval.py)
@@ -119,6 +120,17 @@ Open your browser at `http://localhost:8501`.
 | `find_files` | `pattern`, `directory="."`, `recursive=True` | Search for files by name/glob (e.g. `*.py`). |
 | `search_and_count` | `query`, `directory="."`, `file_pattern="*"`, `is_regex=False` | Search file contents and return match counts & snippets. |
 | `list_directory` | `directory="."`, `max_depth=2` | List files and folders with size and counts. |
+| `fuzzy_search_content` | `query`, `directory="."`, `file_pattern="*"`, `top_k=10`, `min_score=0.05` | Fuzzy/BM25 content ranking without embeddings. |
+| `write_file` | `filepath`, `content`, `overwrite=False`, `create_dirs=True` | Create or overwrite a complete file. |
+| `edit_file` | `filepath`, `operation`, `content`, `start_line`, `end_line`, `anchor`, `position="after"` | Insert, replace a line range, or append. |
+| `multi_edit_file` | `filepath`, `edits=[{old_string, new_string, replace_all}]` | Several exact replacements applied atomically. |
+| `update_file` | `filepath`, `content`, `mode="replace"`, `start_line`, `end_line`, `old_content` | Whole-file, line-range, or find/replace update. |
+| `create_directory` | `dirpath`, `parents=True`, `exist_ok=True` | Create a folder. |
+| `move_path` | `source`, `destination`, `overwrite=False` | Move or rename a file/folder. |
+| `copy_path` | `source`, `destination`, `overwrite=False` | Copy a file or a whole tree. |
+| `delete_path` | `path`, `recursive=False`, `missing_ok=False` | Delete a file, or a folder with `recursive=True`. Refuses roots/workspace root. |
+| `run_command` | `command`, `working_dir="."`, `timeout_seconds=120`, `shell="auto"` | Run tests/linters/git/builds. Shell auto-detected: PowerShell or cmd on Windows, bash/sh elsewhere. |
+| `get_system_info` | — | Host OS, release, default shell, path separator, workspace dir, Python version. |
 | `google_web_search` | `query`, `max_results=5` | Live web search returning titles, snippets, and URLs. |
 | `search_knowledge_graph` | `query`, `directory=""`, `max_results=5` | Search indexed folders in Neo4j; returns excerpts with path, directory, and line metadata. |
 | `list_knowledge_graph_folders` | — | List indexed roots with file/folder counts and graph totals. |
