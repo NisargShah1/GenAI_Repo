@@ -1,12 +1,35 @@
 import os
 import re
 import math
+import shutil
 import fnmatch
 import difflib
+import platform
+import subprocess
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from collections import Counter
 import config
+
+IS_WINDOWS = platform.system() == "Windows"
+
+# Commands that would destroy the host or the workspace root. Matched case
+# insensitively against the raw command string before execution.
+_BLOCKED_COMMAND_PATTERNS = (
+    r"rm\s+(-[a-z]*\s+)*-[a-z]*[rf][a-z]*\s+/(\s|$)",
+    r"rm\s+-rf\s+~",
+    r":\(\)\s*\{.*\};\s*:",
+    r"\bmkfs(\.[a-z0-9]+)?\b",
+    r"\bdd\s+if=.*\s+of=/dev/[sh]d[a-z]",
+    r"\bformat\s+[a-z]:",
+    r"\bdel\s+/[a-z]\s.*[a-z]:\\?\s*$",
+    r"remove-item\s+[\"']?[a-z]:\\[\"']?\s+(-recurse|-force)",
+    r"\bshutdown\b",
+    r"\breboot\b",
+)
+
+_MAX_OUTPUT_CHARS = 8000
+
 
 def _resolve_path(path_str: str) -> Path:
     """Helper to safely resolve a path within or relative to the default workspace root."""
@@ -472,8 +495,9 @@ def update_file(
         filepath: Path to the file (absolute or relative to workspace).
         content: Replacement content.
         mode: One of replace, lines, find_replace.
-        start_line/end_line: Required for mode='lines'.
-        old_content: Required for mode='find_replace'.
+        start_line: First line to replace (1-indexed). Required for mode='lines'.
+        end_line: Last line to replace (1-indexed, inclusive). Required for mode='lines'.
+        old_content: Exact text to replace. Required for mode='find_replace'.
         create_if_missing: For mode='replace', create the file if missing.
 
     Returns:
@@ -795,3 +819,520 @@ def edit_file(
             "status": "error",
             "message": f"Failed to edit file: {str(e)}",
         }
+
+# ---------------------------------------------------------------------------
+# Multi-edit
+# ---------------------------------------------------------------------------
+
+def multi_edit_file(filepath: str, edits: List[Dict[str, str]]) -> Dict[str, Any]:
+    """
+    Apply several exact find/replace edits to one file in a single atomic operation.
+
+    Edits are applied in order, so a later edit sees the result of earlier ones.
+    Nothing is written when any edit fails, so the file never ends up half-edited.
+
+    Args:
+        filepath: Path of the existing file (absolute or relative to workspace).
+        edits: List of edit objects. Each object has:
+            old_string (str, required): exact text to find; must be unique in the
+                file unless replace_all is true.
+            new_string (str, required): replacement text; use "" to delete.
+            replace_all (bool, optional): replace every occurrence. Default false.
+
+    Returns:
+        Dictionary with status, filepath, edits_applied, replacements per edit,
+        and line counts before/after.
+
+    Example:
+        edits=[{"old_string": "timeout=30", "new_string": "timeout=60"},
+               {"old_string": "DEBUG = True", "new_string": "DEBUG = False"}]
+    """
+    try:
+        path = _resolve_path(filepath)
+
+        if not path.exists():
+            return {"status": "error", "message": f"File not found: {filepath}"}
+        if not path.is_file():
+            return {"status": "error", "message": f"Path is not a file: {filepath}"}
+        if not edits:
+            return {"status": "error", "message": "edits must contain at least one edit."}
+
+        original = path.read_text(encoding="utf-8", errors="replace")
+        working = original
+        applied: List[Dict[str, Any]] = []
+
+        for position, edit in enumerate(edits, start=1):
+            if not isinstance(edit, dict):
+                return {
+                    "status": "error",
+                    "message": f"Edit {position} must be an object with old_string and new_string.",
+                }
+
+            old_string = edit.get("old_string")
+            new_string = edit.get("new_string")
+            replace_all = bool(edit.get("replace_all", False))
+
+            if not old_string:
+                return {
+                    "status": "error",
+                    "message": f"Edit {position} is missing a non-empty old_string.",
+                }
+            if new_string is None:
+                return {
+                    "status": "error",
+                    "message": f"Edit {position} is missing new_string (use \"\" to delete).",
+                }
+
+            occurrences = working.count(old_string)
+            if occurrences == 0:
+                return {
+                    "status": "error",
+                    "message": (
+                        f"Edit {position}: old_string was not found. "
+                        "No changes were written."
+                    ),
+                }
+            if occurrences > 1 and not replace_all:
+                return {
+                    "status": "error",
+                    "message": (
+                        f"Edit {position}: old_string occurs {occurrences} times. "
+                        "Add more surrounding context or set replace_all=true. "
+                        "No changes were written."
+                    ),
+                }
+
+            working = (
+                working.replace(old_string, new_string)
+                if replace_all
+                else working.replace(old_string, new_string, 1)
+            )
+            applied.append({
+                "edit": position,
+                "replacements": occurrences if replace_all else 1,
+            })
+
+        path.write_text(working, encoding="utf-8", newline="")
+
+        return {
+            "status": "success",
+            "operation": "multi_edit",
+            "filepath": str(path),
+            "edits_applied": len(applied),
+            "details": applied,
+            "lines_before": len(original.splitlines()),
+            "lines_after": len(working.splitlines()),
+        }
+    except Exception as e:
+        return {"status": "error", "message": f"Failed to apply edits: {str(e)}"}
+
+
+# ---------------------------------------------------------------------------
+# Directory / path management
+# ---------------------------------------------------------------------------
+
+def create_directory(
+    dirpath: str,
+    parents: bool = True,
+    exist_ok: bool = True,
+) -> Dict[str, Any]:
+    """
+    Create a directory. Use before writing files into a new folder.
+
+    Args:
+        dirpath: Directory path to create (absolute or relative to workspace).
+        parents: Create missing parent directories too. Default True.
+        exist_ok: Succeed when the directory already exists. Default True.
+
+    Returns:
+        Dictionary with status, dirpath and whether it already existed.
+    """
+    try:
+        path = _resolve_path(dirpath)
+        already_existed = path.exists()
+
+        if already_existed and not path.is_dir():
+            return {"status": "error", "message": f"Path exists but is not a directory: {dirpath}"}
+
+        path.mkdir(parents=parents, exist_ok=exist_ok)
+
+        return {
+            "status": "success",
+            "operation": "create_directory",
+            "dirpath": str(path),
+            "already_existed": already_existed,
+        }
+    except FileExistsError:
+        return {"status": "error", "message": f"Directory already exists: {dirpath}"}
+    except FileNotFoundError:
+        return {
+            "status": "error",
+            "message": f"Parent directory missing for: {dirpath}. Set parents=True.",
+        }
+    except Exception as e:
+        return {"status": "error", "message": f"Failed to create directory: {str(e)}"}
+
+
+def _is_protected_path(path: Path) -> bool:
+    """True when the path is a filesystem/workspace root that must not be removed."""
+    resolved = path.resolve()
+    if resolved.parent == resolved:  # '/' or 'C:\\'
+        return True
+    if resolved == Path(config.DEFAULT_WORKSPACE_DIR).resolve():
+        return True
+    if resolved == Path.home().resolve():
+        return True
+    return False
+
+
+def delete_path(
+    path: str,
+    recursive: bool = False,
+    missing_ok: bool = False,
+) -> Dict[str, Any]:
+    """
+    Delete a file, or delete a directory when recursive=True. Deletion is permanent.
+
+    Args:
+        path: File or directory to delete (absolute or relative to workspace).
+        recursive: Required (True) to delete a directory and everything inside it.
+            Ignored for files. Default False.
+        missing_ok: Return success instead of an error when the path does not
+            exist. Default False.
+
+    Returns:
+        Dictionary with status, deleted path, kind ('file' or 'directory') and
+        the number of entries removed.
+    """
+    try:
+        target = _resolve_path(path)
+
+        if not target.exists():
+            if missing_ok:
+                return {
+                    "status": "success",
+                    "operation": "delete",
+                    "path": str(target),
+                    "deleted": False,
+                    "message": "Path did not exist.",
+                }
+            return {"status": "error", "message": f"Path not found: {path}"}
+
+        if _is_protected_path(target):
+            return {
+                "status": "error",
+                "message": f"Refusing to delete protected path: {target}",
+            }
+
+        if target.is_dir():
+            if not recursive:
+                return {
+                    "status": "error",
+                    "message": (
+                        f"{path} is a directory. Set recursive=True to delete it "
+                        "with all of its contents."
+                    ),
+                }
+            entries = sum(1 for _ in target.rglob("*"))
+            shutil.rmtree(target)
+            return {
+                "status": "success",
+                "operation": "delete",
+                "path": str(target),
+                "kind": "directory",
+                "deleted": True,
+                "entries_removed": entries,
+            }
+
+        target.unlink()
+        return {
+            "status": "success",
+            "operation": "delete",
+            "path": str(target),
+            "kind": "file",
+            "deleted": True,
+        }
+    except PermissionError as e:
+        return {"status": "error", "message": f"Permission denied: {str(e)}"}
+    except Exception as e:
+        return {"status": "error", "message": f"Failed to delete path: {str(e)}"}
+
+
+def move_path(
+    source: str,
+    destination: str,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """
+    Move or rename a file or directory.
+
+    Args:
+        source: Existing file or directory (absolute or relative to workspace).
+        destination: New path. When it is an existing directory, source is moved
+            inside it, keeping its name.
+        overwrite: Replace destination when it already exists. Default False.
+
+    Returns:
+        Dictionary with status, source, destination and kind.
+    """
+    try:
+        src = _resolve_path(source)
+        dst = _resolve_path(destination)
+
+        if not src.exists():
+            return {"status": "error", "message": f"Source not found: {source}"}
+        if _is_protected_path(src):
+            return {"status": "error", "message": f"Refusing to move protected path: {src}"}
+
+        if dst.is_dir() and src.name != dst.name:
+            dst = dst / src.name
+
+        if dst.exists():
+            if not overwrite:
+                return {
+                    "status": "error",
+                    "message": (
+                        f"Destination already exists: {dst}. "
+                        "Set overwrite=True to replace it."
+                    ),
+                }
+            if dst.is_dir():
+                shutil.rmtree(dst)
+            else:
+                dst.unlink()
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+
+        return {
+            "status": "success",
+            "operation": "move",
+            "source": str(src),
+            "destination": str(dst),
+            "kind": "directory" if dst.is_dir() else "file",
+        }
+    except Exception as e:
+        return {"status": "error", "message": f"Failed to move path: {str(e)}"}
+
+
+def copy_path(
+    source: str,
+    destination: str,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """
+    Copy a file, or copy a directory tree.
+
+    Args:
+        source: Existing file or directory (absolute or relative to workspace).
+        destination: Target path. When it is an existing directory, source is
+            copied inside it, keeping its name.
+        overwrite: Replace destination when it already exists. Default False.
+
+    Returns:
+        Dictionary with status, source, destination and kind.
+    """
+    try:
+        src = _resolve_path(source)
+        dst = _resolve_path(destination)
+
+        if not src.exists():
+            return {"status": "error", "message": f"Source not found: {source}"}
+
+        if dst.is_dir() and src.name != dst.name:
+            dst = dst / src.name
+
+        if dst.exists():
+            if not overwrite:
+                return {
+                    "status": "error",
+                    "message": (
+                        f"Destination already exists: {dst}. "
+                        "Set overwrite=True to replace it."
+                    ),
+                }
+            if dst.is_dir():
+                shutil.rmtree(dst)
+            else:
+                dst.unlink()
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+
+        if src.is_dir():
+            shutil.copytree(src, dst)
+            kind = "directory"
+        else:
+            shutil.copy2(src, dst)
+            kind = "file"
+
+        return {
+            "status": "success",
+            "operation": "copy",
+            "source": str(src),
+            "destination": str(dst),
+            "kind": kind,
+        }
+    except Exception as e:
+        return {"status": "error", "message": f"Failed to copy path: {str(e)}"}
+
+
+# ---------------------------------------------------------------------------
+# Host information and shell execution
+# ---------------------------------------------------------------------------
+
+def default_shell() -> str:
+    """Name of the shell used for run_command on this host."""
+    if IS_WINDOWS:
+        return "powershell" if shutil.which("powershell") or shutil.which("pwsh") else "cmd"
+    return "bash" if shutil.which("bash") else "sh"
+
+
+def get_system_info() -> Dict[str, Any]:
+    """
+    Report the host OS and shell. Call this before run_command when the correct
+    command syntax matters (PowerShell/cmd on Windows vs bash on Linux/macOS).
+
+    Returns:
+        Dictionary with os_name ('Windows', 'Linux' or 'Darwin'), os_release,
+        is_windows, default_shell, path_separator, workspace_dir, current_dir
+        and python_version.
+    """
+    try:
+        return {
+            "status": "success",
+            "os_name": platform.system(),
+            "os_release": platform.release(),
+            "os_version": platform.version(),
+            "machine": platform.machine(),
+            "is_windows": IS_WINDOWS,
+            "default_shell": default_shell(),
+            "path_separator": os.sep,
+            "workspace_dir": str(Path(config.DEFAULT_WORKSPACE_DIR).resolve()),
+            "current_dir": os.getcwd(),
+            "python_version": platform.python_version(),
+        }
+    except Exception as e:
+        return {"status": "error", "message": f"Failed to read system info: {str(e)}"}
+
+
+def _build_shell_command(command: str, shell: str) -> List[str]:
+    """Wrap a command string in the argv of the requested shell."""
+    if shell == "powershell":
+        executable = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+        return [executable, "-NoProfile", "-NonInteractive", "-Command", command]
+    if shell == "cmd":
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command]
+    if shell == "sh":
+        return ["/bin/sh", "-c", command]
+    return [shutil.which("bash") or "/bin/bash", "-lc", command]
+
+
+def run_command(
+    command: str,
+    working_dir: str = ".",
+    timeout_seconds: int = 120,
+    shell: str = "auto",
+) -> Dict[str, Any]:
+    """
+    Run a shell command and return its output. Use for tests, linters, builds,
+    package managers, git, and any file operation without a dedicated tool.
+
+    The shell is chosen from the host OS: PowerShell (or cmd) on Windows, bash
+    (or sh) elsewhere. Write commands in that shell's syntax; call
+    get_system_info first if unsure. Commands are non-interactive: they cannot
+    answer prompts, so pass flags such as -y. Destructive whole-disk commands
+    are rejected.
+
+    Args:
+        command: Command line to execute, e.g. 'pytest -q' or 'git status'.
+        working_dir: Directory to run in (absolute or relative to workspace).
+            Default '.' (the workspace root).
+        timeout_seconds: Kill the command after this many seconds. Default 120.
+        shell: 'auto' (default, detect from OS), 'powershell', 'cmd', 'bash' or 'sh'.
+
+    Returns:
+        Dictionary with status, exit_code, stdout, stderr, shell_used, os_name,
+        working_dir, timed_out and whether output was truncated.
+    """
+    try:
+        if not command or not command.strip():
+            return {"status": "error", "message": "command must not be empty."}
+
+        lowered = command.lower()
+        for pattern in _BLOCKED_COMMAND_PATTERNS:
+            if re.search(pattern, lowered):
+                return {
+                    "status": "error",
+                    "message": (
+                        "Command rejected as destructive to the host. "
+                        "Delete specific paths with delete_path instead."
+                    ),
+                }
+
+        cwd = _resolve_path(working_dir)
+        if not cwd.exists() or not cwd.is_dir():
+            return {"status": "error", "message": f"working_dir not found: {working_dir}"}
+
+        requested = (shell or "auto").lower()
+        if requested == "auto":
+            requested = default_shell()
+        if requested not in {"powershell", "cmd", "bash", "sh"}:
+            return {
+                "status": "error",
+                "message": "shell must be 'auto', 'powershell', 'cmd', 'bash' or 'sh'.",
+            }
+        if requested in {"powershell", "cmd"} and not IS_WINDOWS:
+            return {
+                "status": "error",
+                "message": f"{requested} is not available on {platform.system()}. Use shell='auto'.",
+            }
+        if requested in {"bash", "sh"} and IS_WINDOWS and not shutil.which(requested):
+            return {
+                "status": "error",
+                "message": f"{requested} is not available on Windows. Use shell='auto'.",
+            }
+
+        argv = _build_shell_command(command, requested)
+
+        timed_out = False
+        try:
+            completed = subprocess.run(
+                argv,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(1, timeout_seconds),
+            )
+            stdout = completed.stdout or ""
+            stderr = completed.stderr or ""
+            exit_code = completed.returncode
+        except subprocess.TimeoutExpired as expired:
+            timed_out = True
+            stdout = expired.stdout or ""
+            stderr = expired.stderr or ""
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode("utf-8", errors="replace")
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            exit_code = -1
+
+        truncated = len(stdout) > _MAX_OUTPUT_CHARS or len(stderr) > _MAX_OUTPUT_CHARS
+
+        return {
+            "status": "success" if exit_code == 0 and not timed_out else "error",
+            "command": command,
+            "shell_used": requested,
+            "os_name": platform.system(),
+            "working_dir": str(cwd),
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "stdout": stdout[-_MAX_OUTPUT_CHARS:],
+            "stderr": stderr[-_MAX_OUTPUT_CHARS:],
+            "output_truncated": truncated,
+        }
+    except FileNotFoundError as e:
+        return {"status": "error", "message": f"Shell not available: {str(e)}"}
+    except Exception as e:
+        return {"status": "error", "message": f"Failed to run command: {str(e)}"}
