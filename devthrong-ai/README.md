@@ -25,6 +25,7 @@ An autonomous AI Agent built with **Google Agent Development Kit (ADK)** and the
   - Neo4j panel to index/remove folders and view graph stats.
   - Per-question "Knowledge Graph Context" panel showing the retrieved files, paths, directories, line ranges, match reason, score, and the exact text handed to the LLM.
   - Quick action prompt starters.
+  - Clickable file references in answers: files named in a message open in a side viewer showing the full file with the referenced content highlighted.
 
 ---
 

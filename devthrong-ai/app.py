@@ -1,4 +1,6 @@
 import os
+import re
+import html
 import json
 import time
 import requests
@@ -223,6 +225,71 @@ def build_context_messages(messages):
                 if m.get("content"):
                     context.append({"role": "assistant", "content": m["content"]})
     return context
+
+FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+
+
+def file_refs_in(text: str):
+    """Backticked tokens in the text that resolve to real files in the workspace."""
+    refs = []
+    for token in INLINE_CODE_RE.findall(text or ""):
+        path = Path(token.strip())
+        if not path.is_absolute():
+            path = Path(st.session_state.workspace_dir) / path
+        if path.is_file() and str(path) not in refs:
+            refs.append(str(path))
+    return refs
+
+
+def render_file_refs(text: str, key: str):
+    """Clickable buttons for files referenced in a message; open the side viewer."""
+    for i, ref in enumerate(file_refs_in(text)):
+        if st.button(f"\U0001F4C4 {Path(ref).name}", key=f"{key}_{i}", help=ref):
+            st.session_state.view_file = ref
+            st.session_state.view_snippet = text or ""
+            st.rerun()
+
+
+def render_file_viewer(container):
+    """Side panel showing the full file with the referenced content highlighted."""
+    path = st.session_state.get("view_file")
+    with container:
+        title_col, close_col = st.columns([5, 1])
+        title_col.markdown(f"**\U0001F4C4 `{path}`**")
+        if close_col.button("\u2716", key="close_viewer", help="Close file viewer"):
+            st.session_state.view_file = None
+            st.rerun()
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            st.error(f"Cannot read file: {exc}")
+            return
+        # Highlight the first code block from the message that appears in the file.
+        start = end = -1
+        for block in FENCED_BLOCK_RE.findall(st.session_state.get("view_snippet") or ""):
+            block = block.strip("\n")
+            found = text.find(block) if block else -1
+            if found != -1:
+                start, end = found, found + len(block)
+                break
+        if start == -1:
+            st.code(text, language=None, line_numbers=True)
+        else:
+            st.caption(
+                f"Highlighted lines {text.count(chr(10), 0, start) + 1}"
+                f"-{text.count(chr(10), 0, end) + 1}"
+            )
+            body = (
+                html.escape(text[:start])
+                + "<mark>" + html.escape(text[start:end]) + "</mark>"
+                + html.escape(text[end:])
+            )
+            st.markdown(
+                f"<pre style='max-height:75vh;overflow:auto;font-size:0.8rem'>{body}</pre>",
+                unsafe_allow_html=True,
+            )
+
 
 # Initialize session state
 if "messages" not in st.session_state:
@@ -465,9 +532,16 @@ if not st.session_state.messages:
         if st.button("🌐 Google Web Search for Qwen", use_container_width=True):
             st.session_state.quick_prompt = "Perform a web search using Google to find recent features, capabilities, and benchmarks of Qwen 2.5 and Qwen 3.5."
 
+# Side file viewer: opens when a file reference in the chat is clicked
+if st.session_state.get("view_file"):
+    chat_col, viewer_col = st.columns([3, 2], gap="medium")
+    render_file_viewer(viewer_col)
+else:
+    chat_col = st.container()
+
 # Render Chat History
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"], avatar="🧑‍💻" if msg["role"] == "user" else "🤖"):
+for msg_index, msg in enumerate(st.session_state.messages):
+    with chat_col.chat_message(msg["role"], avatar="🧑‍💻" if msg["role"] == "user" else "🤖"):
         render_kg_retrieval(msg.get("kg_retrieval"))
         # Render intermediate events (reasoning, tool calls, tool results)
         if "events" in msg and msg["events"]:
@@ -489,6 +563,7 @@ for msg in st.session_state.messages:
                     st.json(event.get("result", {}))
         if msg.get("content"):
             st.markdown(msg["content"])
+            render_file_refs(msg["content"], key=f"refs_{msg_index}")
 
 # Handle Input
 prompt_input = st.chat_input("Ask your agent to read files, search code, count occurrences, or search the web...")
@@ -501,7 +576,7 @@ if "quick_prompt" in st.session_state and st.session_state.quick_prompt:
 if prompt_input:
     # Append User Message
     st.session_state.messages.append({"role": "user", "content": prompt_input})
-    with st.chat_message("user", avatar="🧑‍💻"):
+    with chat_col.chat_message("user", avatar="🧑‍💻"):
         st.markdown(prompt_input)
 
     # Retrieve knowledge graph context for this question
@@ -527,7 +602,7 @@ if prompt_input:
     )
 
     # Assistant response stream
-    with st.chat_message("assistant", avatar="🤖"):
+    with chat_col.chat_message("assistant", avatar="🤖"):
         render_kg_retrieval(kg_payload)
         events_recorded = []
         status_placeholder = st.empty()
@@ -668,6 +743,7 @@ if prompt_input:
         collapse_active_tool()
         if final_text:
             answer_placeholder.markdown(final_text)
+            render_file_refs(final_text, key="refs_live")
 
         # Save assistant message to history
         st.session_state.messages.append({
