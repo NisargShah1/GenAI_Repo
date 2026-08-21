@@ -26,6 +26,41 @@ class Neo4jUnavailableError(RuntimeError):
     """Raised when the Neo4j driver or server cannot be used."""
 
 
+# Routing schemes (Aura / clusters) mapped to the direct scheme to retry with
+# when the routing table cannot be fetched, e.g. behind a firewall or proxy
+# that blocks the routing handshake.
+_DIRECT_SCHEME_FALLBACK = {
+    "neo4j": "bolt",
+    "neo4j+s": "bolt+s",
+    "neo4j+ssc": "bolt+ssc",
+}
+
+_ROUTING_HINT = (
+    "Could not fetch the Neo4j routing table. Common causes: the Aura instance "
+    "is paused, outbound TCP port 7687 is blocked by a firewall/proxy, or the "
+    "URI scheme is wrong. For Aura use neo4j+s://<id>.databases.neo4j.io with "
+    "user `neo4j`; a direct bolt+s://<id>.databases.neo4j.io URI also works "
+    "for a single instance."
+)
+
+
+def _direct_uri(uri: str) -> Optional[str]:
+    """Return the equivalent single-instance URI for a routing URI."""
+    scheme, separator, rest = uri.partition("://")
+    if not separator:
+        return None
+    fallback = _DIRECT_SCHEME_FALLBACK.get(scheme.lower())
+    return f"{fallback}://{rest}" if fallback else None
+
+
+def _is_routing_error(exc: Optional[BaseException]) -> bool:
+    """True when the failure looks like a routing/discovery problem."""
+    if exc is None:
+        return False
+    text = str(exc).lower()
+    return "routing" in text or "unable to retrieve routing information" in text
+
+
 CONSTRAINTS = [
     "CREATE CONSTRAINT kg_directory_path IF NOT EXISTS "
     "FOR (d:Directory) REQUIRE d.path IS UNIQUE",
@@ -88,15 +123,48 @@ class Neo4jStore:
                     "Run `pip install -r requirements.txt`."
                 ) from exc
 
-            try:
-                self._driver = GraphDatabase.driver(
-                    self.uri, auth=(self.user, self.password)
-                )
-            except Exception as exc:
-                raise Neo4jUnavailableError(
-                    f"Could not create a Neo4j driver for {self.uri}: {exc}"
-                ) from exc
+            self._driver = self._connect(GraphDatabase)
         return self._driver
+
+    def _connect(self, graph_database: Any):
+        """
+        Create a verified driver.
+
+        Routing URIs (``neo4j://``, ``neo4j+s://``) are retried once with the
+        matching direct scheme (``bolt://``, ``bolt+s://``) so a blocked routing
+        handshake still connects to a single instance such as Aura.
+        """
+        candidates = [self.uri]
+        fallback = _direct_uri(self.uri)
+        if fallback:
+            candidates.append(fallback)
+
+        last_error: Optional[BaseException] = None
+        for candidate in candidates:
+            driver = None
+            try:
+                driver = graph_database.driver(
+                    candidate,
+                    auth=(self.user, self.password),
+                    connection_timeout=config.NEO4J_CONNECTION_TIMEOUT,
+                )
+                driver.verify_connectivity()
+                self.uri = candidate
+                return driver
+            except Exception as exc:
+                last_error = exc
+                if driver is not None:
+                    try:
+                        driver.close()
+                    except Exception:
+                        pass
+                if not _is_routing_error(exc):
+                    break
+
+        message = f"Could not connect to Neo4j at {self.uri}: {last_error}"
+        if _is_routing_error(last_error):
+            message = f"{message}. {_ROUTING_HINT}"
+        raise Neo4jUnavailableError(message) from last_error
 
     def close(self) -> None:
         if self._driver is not None:
