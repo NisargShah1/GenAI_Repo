@@ -83,6 +83,8 @@ cp .env.example .env
 ```
 Settings include `OLLAMA_BASE_URL` (`http://localhost:11434`), `DEFAULT_OLLAMA_MODEL` (`ollama_chat/qwen3.5:2b`), `OLLAMA_NUM_CTX` (context window requested from Ollama, default `16384`), `MAX_TOOL_RESULT_CHARS` (cap on a single tool result fed back to the model, default `8000`), optional `GEMINI_API_KEY`, and the Neo4j connection (`NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD`, `NEO4J_DATABASE`).
 
+Optional Vertex AI Gemini (`vertex_ai/gemini-3.5-flash`): set `GOOGLE_APPLICATION_CREDENTIALS` (path to a GCP service-account JSON key file) and `GOOGLE_CLOUD_PROJECT` (project id); optionally `VERTEX_LOCATION` (default `us-central1`). When both are set and the key file exists, the model appears in the model selector.
+
 > **Why `OLLAMA_NUM_CTX` matters:** Ollama's default context window is small; when the prompt (tool schemas + knowledge graph context + tool results) exceeds it, Ollama silently prunes messages and can drop the user query, which makes qwen3.x models fail with `no user query found in messages`. The app requests a larger window and truncates oversized tool results to avoid this.
 
 ### 4. Start Neo4j (for the knowledge graph)

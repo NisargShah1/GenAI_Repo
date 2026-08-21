@@ -277,11 +277,16 @@ with st.sidebar:
     # Add Gemini option
     available_model_options.append("gemini/gemini-2.5-flash")
 
+    # Optional Vertex AI Gemini: shown only when GOOGLE_APPLICATION_CREDENTIALS
+    # (service-account JSON key file) and GOOGLE_CLOUD_PROJECT are configured.
+    if config.vertex_ai_configured():
+        available_model_options.append(config.DEFAULT_VERTEX_GEMINI_MODEL)
+
     selected_model = st.selectbox(
         "Select Model / Engine:",
         options=available_model_options,
         index=0,
-        help="Select local Ollama model or Google Gemini"
+        help="Select local Ollama model, Google Gemini, or Vertex AI Gemini"
     )
 
     # Workspace directory selector

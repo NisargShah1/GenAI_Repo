@@ -508,6 +508,15 @@ class AgentRunner:
                     # Ollama defaults to a small context window and silently
                     # prunes messages (including the user query) beyond it.
                     completion_kwargs["num_ctx"] = config.OLLAMA_NUM_CTX
+                elif self.model_name.lower().startswith("vertex_ai/"):
+                    # Vertex AI auth: service-account JSON key file plus
+                    # project id, both taken from the environment.
+                    completion_kwargs["vertex_project"] = config.GOOGLE_CLOUD_PROJECT
+                    completion_kwargs["vertex_location"] = config.VERTEX_LOCATION
+                    if config.GOOGLE_APPLICATION_CREDENTIALS:
+                        completion_kwargs["vertex_credentials"] = (
+                            config.GOOGLE_APPLICATION_CREDENTIALS
+                        )
 
                 response_stream = litellm.completion(
                     model=self.model_name,

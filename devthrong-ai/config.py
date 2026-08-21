@@ -29,6 +29,26 @@ MAX_TOOL_RESULT_CHARS = int(os.getenv("MAX_TOOL_RESULT_CHARS", 8_000))
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", ""))
 DEFAULT_GEMINI_MODEL = os.getenv("DEFAULT_GEMINI_MODEL", "gemini-2.5-flash")
 
+# Vertex AI settings (optional). Auth uses a service-account JSON key file
+# (GOOGLE_APPLICATION_CREDENTIALS) plus the GCP project id
+# (GOOGLE_CLOUD_PROJECT). The Vertex model option only appears when both
+# are configured.
+GOOGLE_APPLICATION_CREDENTIALS = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+GOOGLE_CLOUD_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
+VERTEX_LOCATION = os.getenv("VERTEX_LOCATION", "us-central1")
+DEFAULT_VERTEX_GEMINI_MODEL = os.getenv(
+    "DEFAULT_VERTEX_GEMINI_MODEL", "vertex_ai/gemini-3.5-flash"
+)
+
+
+def vertex_ai_configured() -> bool:
+    """Vertex AI is usable when the key file exists and a project is set."""
+    return bool(
+        GOOGLE_CLOUD_PROJECT
+        and GOOGLE_APPLICATION_CREDENTIALS
+        and Path(GOOGLE_APPLICATION_CREDENTIALS).is_file()
+    )
+
 # Default workspace directory for file tools
 DEFAULT_WORKSPACE_DIR = os.getenv("WORKSPACE_DIR", str(REPO_ROOT))
 
