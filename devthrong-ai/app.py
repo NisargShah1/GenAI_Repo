@@ -77,18 +77,26 @@ def check_ollama_status(url: str):
     except Exception:
         return False, []
 
-def apply_neo4j_settings(uri: str, user: str, password: str, database: str):
+def apply_neo4j_settings(
+    uri: str,
+    user: str,
+    password: str,
+    database: str,
+    trust_all_certificates: bool = False,
+):
     """Point the shared Neo4j store at the settings entered in the sidebar."""
     changed = (
         config.NEO4J_URI != uri
         or config.NEO4J_USER != user
         or config.NEO4J_PASSWORD != password
         or config.NEO4J_DATABASE != database
+        or config.NEO4J_TRUST_ALL_CERTIFICATES != trust_all_certificates
     )
     config.NEO4J_URI = uri
     config.NEO4J_USER = user
     config.NEO4J_PASSWORD = password
     config.NEO4J_DATABASE = database
+    config.NEO4J_TRUST_ALL_CERTIFICATES = trust_all_certificates
     if changed:
         reset_store()
 
@@ -229,6 +237,7 @@ if "kg_settings" not in st.session_state:
         "user": config.NEO4J_USER,
         "password": config.NEO4J_PASSWORD,
         "database": config.NEO4J_DATABASE,
+        "trust_all_certificates": config.NEO4J_TRUST_ALL_CERTIFICATES,
     }
 
 if "kg_use_context" not in st.session_state:
@@ -301,11 +310,21 @@ with st.sidebar:
         kg_database = st.text_input(
             "Database", value=st.session_state.kg_settings["database"]
         )
+        kg_trust_all = st.checkbox(
+            "Trust all TLS certificates",
+            value=st.session_state.kg_settings["trust_all_certificates"],
+            help=(
+                "Keep the connection encrypted but skip certificate "
+                "verification. Use when a proxy or antivirus intercepts TLS "
+                "and causes SSLCertVerificationError."
+            ),
+        )
         st.session_state.kg_settings = {
             "uri": kg_uri,
             "user": kg_user,
             "password": kg_password,
             "database": kg_database,
+            "trust_all_certificates": kg_trust_all,
         }
 
     apply_neo4j_settings(**st.session_state.kg_settings)

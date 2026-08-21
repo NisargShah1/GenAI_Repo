@@ -61,6 +61,9 @@ NEO4J_USER = (
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
 NEO4J_DATABASE = os.getenv("NEO4J_DATABASE", "neo4j")
 NEO4J_CONNECTION_TIMEOUT = _env_int("NEO4J_CONNECTION_TIMEOUT", 15)
+# TLS handling for remote instances (Aura) behind proxies with custom CAs.
+NEO4J_CA_CERT_FILE = os.getenv("NEO4J_CA_CERT_FILE", "").strip()
+NEO4J_TRUST_ALL_CERTIFICATES = _env_bool("NEO4J_TRUST_ALL_CERTIFICATES", False)
 
 # Automatically attach graph context to every question when the graph is ready.
 KG_AUTO_CONTEXT = _env_bool("KG_AUTO_CONTEXT", True)

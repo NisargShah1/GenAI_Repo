@@ -90,6 +90,13 @@ NEO4J_USER=neo4j            # always `neo4j`; the instance id is not a username
 NEO4J_PASSWORD=<generated password>
 NEO4J_DATABASE=neo4j
 ```
+`SSLCertVerificationError` / `Failed to establish encrypted connection` means the TLS certificate could not be verified — typically a corporate proxy or antivirus intercepting TLS, or an outdated CA bundle (`pip install --upgrade certifi`). Either trust the interceptor's root CA or skip verification (still encrypted), via env or the sidebar checkbox:
+```env
+NEO4J_CA_CERT_FILE=C:/certs/corporate-root-ca.pem
+# or
+NEO4J_TRUST_ALL_CERTIFICATES=true
+```
+
 `Unable to retrieve routing information` means the routing handshake failed — the instance is paused, or outbound TCP 7687 is blocked by a firewall/proxy. The app automatically retries a `neo4j+s://` URI as `bolt+s://` (direct, single instance); you can also set that scheme explicitly.
 
 ### 5. Run the Streamlit Application
