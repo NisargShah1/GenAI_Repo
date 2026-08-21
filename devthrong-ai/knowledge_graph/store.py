@@ -16,8 +16,9 @@ indexed ``root`` so retrieval can report where context came from.
 
 from __future__ import annotations
 
+import ssl
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import config
 
@@ -59,6 +60,54 @@ def _is_routing_error(exc: Optional[BaseException]) -> bool:
         return False
     text = str(exc).lower()
     return "routing" in text or "unable to retrieve routing information" in text
+
+
+# TLS schemes: `+s` verifies the certificate chain, `+ssc` accepts self-signed
+# certificates. The plain schemes allow explicit TLS configuration.
+_SELF_SIGNED_SCHEME = {
+    "neo4j+s": "neo4j+ssc",
+    "bolt+s": "bolt+ssc",
+    "neo4j": "neo4j+ssc",
+    "bolt": "bolt+ssc",
+}
+
+_BASE_SCHEME = {
+    "neo4j+s": "neo4j",
+    "neo4j+ssc": "neo4j",
+    "bolt+s": "bolt",
+    "bolt+ssc": "bolt",
+}
+
+_TLS_HINT = (
+    "TLS certificate verification failed. This usually means a corporate "
+    "proxy/antivirus is intercepting TLS, or the local CA bundle is missing or "
+    "outdated. Fixes: point NEO4J_CA_CERT_FILE at the proxy's root CA "
+    "certificate (recommended), run `pip install --upgrade certifi`, or set "
+    "NEO4J_TRUST_ALL_CERTIFICATES=true to keep the connection encrypted "
+    "without verifying the certificate."
+)
+
+
+def _is_tls_error(exc: Optional[BaseException]) -> bool:
+    """True when the failure looks like a TLS/certificate problem."""
+    if exc is None:
+        return False
+    text = str(exc).lower()
+    return (
+        "sslcertverificationerror" in text
+        or "certificate verify failed" in text
+        or "failed to establish encrypted connection" in text
+        or ("ssl" in text and "certificate" in text)
+    )
+
+
+def _swap_scheme(uri: str, mapping: Dict[str, str]) -> Optional[str]:
+    """Rewrite the URI scheme using ``mapping``; None when not applicable."""
+    scheme, separator, rest = uri.partition("://")
+    if not separator:
+        return None
+    new_scheme = mapping.get(scheme.lower())
+    return f"{new_scheme}://{rest}" if new_scheme else None
 
 
 CONSTRAINTS = [
@@ -126,6 +175,28 @@ class Neo4jStore:
             self._driver = self._connect(GraphDatabase)
         return self._driver
 
+    def _tls_target(self, uri: str) -> Tuple[str, Dict[str, Any]]:
+        """
+        Apply TLS preferences to a URI and return ``(uri, driver_kwargs)``.
+
+        NEO4J_TRUST_ALL_CERTIFICATES switches to the ``+ssc`` scheme (still
+        encrypted, certificate not verified). NEO4J_CA_CERT_FILE keeps
+        verification but trusts a custom root CA, which requires the plain
+        scheme because ``+s``/``+ssc`` URIs forbid explicit TLS settings.
+        """
+        kwargs: Dict[str, Any] = {}
+
+        if config.NEO4J_TRUST_ALL_CERTIFICATES:
+            return _swap_scheme(uri, _SELF_SIGNED_SCHEME) or uri, kwargs
+
+        ca_file = config.NEO4J_CA_CERT_FILE
+        if ca_file:
+            context = ssl.create_default_context(cafile=ca_file)
+            kwargs["ssl_context"] = context
+            return _swap_scheme(uri, _BASE_SCHEME) or uri, kwargs
+
+        return uri, kwargs
+
     def _connect(self, graph_database: Any):
         """
         Create a verified driver.
@@ -134,8 +205,9 @@ class Neo4jStore:
         matching direct scheme (``bolt://``, ``bolt+s://``) so a blocked routing
         handshake still connects to a single instance such as Aura.
         """
-        candidates = [self.uri]
-        fallback = _direct_uri(self.uri)
+        requested_uri, tls_kwargs = self._tls_target(self.uri)
+        candidates = [requested_uri]
+        fallback = _direct_uri(requested_uri)
         if fallback:
             candidates.append(fallback)
 
@@ -147,6 +219,7 @@ class Neo4jStore:
                     candidate,
                     auth=(self.user, self.password),
                     connection_timeout=config.NEO4J_CONNECTION_TIMEOUT,
+                    **tls_kwargs,
                 )
                 driver.verify_connectivity()
                 self.uri = candidate
@@ -161,8 +234,10 @@ class Neo4jStore:
                 if not _is_routing_error(exc):
                     break
 
-        message = f"Could not connect to Neo4j at {self.uri}: {last_error}"
-        if _is_routing_error(last_error):
+        message = f"Could not connect to Neo4j at {requested_uri}: {last_error}"
+        if _is_tls_error(last_error):
+            message = f"{message}. {_TLS_HINT}"
+        elif _is_routing_error(last_error):
             message = f"{message}. {_ROUTING_HINT}"
         raise Neo4jUnavailableError(message) from last_error
 
