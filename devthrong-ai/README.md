@@ -83,6 +83,15 @@ docker run -d --name devthrong-neo4j -p 7474:7474 -p 7687:7687 \
 ```
 The app creates its own constraints and full-text indexes on first use. Without Neo4j the app still runs; the graph panel simply reports it is offline.
 
+For **Neo4j Aura**, use the credentials from the console (`NEO4J_USERNAME` is accepted as an alias of `NEO4J_USER`):
+```env
+NEO4J_URI=neo4j+s://<instance-id>.databases.neo4j.io
+NEO4J_USER=neo4j            # always `neo4j`; the instance id is not a username
+NEO4J_PASSWORD=<generated password>
+NEO4J_DATABASE=neo4j
+```
+`Unable to retrieve routing information` means the routing handshake failed — the instance is paused, or outbound TCP 7687 is blocked by a firewall/proxy. The app automatically retries a `neo4j+s://` URI as `bolt+s://` (direct, single instance); you can also set that scheme explicitly.
+
 ### 5. Run the Streamlit Application
 ```bash
 streamlit run app.py
