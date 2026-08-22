@@ -498,26 +498,26 @@ class AgentRunner:
         compaction_retries = 0
         is_ollama = "ollama" in self.model_name.lower()
 
+        completion_kwargs: Dict[str, Any] = {}
+        if is_ollama:
+            completion_kwargs["api_base"] = config.OLLAMA_BASE_URL
+            # Ollama defaults to a small context window and silently
+            # prunes messages (including the user query) beyond it.
+            completion_kwargs["num_ctx"] = config.OLLAMA_NUM_CTX
+        elif self.model_name.lower().startswith("vertex_ai/"):
+            # Vertex AI auth: service-account JSON key file plus
+            # project id, both taken from the environment.
+            completion_kwargs["vertex_project"] = config.GOOGLE_CLOUD_PROJECT
+            completion_kwargs["vertex_location"] = config.VERTEX_LOCATION
+            if config.GOOGLE_APPLICATION_CREDENTIALS:
+                completion_kwargs["vertex_credentials"] = (
+                    config.GOOGLE_APPLICATION_CREDENTIALS
+                )
+
         while iteration < max_iterations:
             iteration += 1
 
             try:
-                completion_kwargs: Dict[str, Any] = {}
-                if is_ollama:
-                    completion_kwargs["api_base"] = config.OLLAMA_BASE_URL
-                    # Ollama defaults to a small context window and silently
-                    # prunes messages (including the user query) beyond it.
-                    completion_kwargs["num_ctx"] = config.OLLAMA_NUM_CTX
-                elif self.model_name.lower().startswith("vertex_ai/"):
-                    # Vertex AI auth: service-account JSON key file plus
-                    # project id, both taken from the environment.
-                    completion_kwargs["vertex_project"] = config.GOOGLE_CLOUD_PROJECT
-                    completion_kwargs["vertex_location"] = config.VERTEX_LOCATION
-                    if config.GOOGLE_APPLICATION_CREDENTIALS:
-                        completion_kwargs["vertex_credentials"] = (
-                            config.GOOGLE_APPLICATION_CREDENTIALS
-                        )
-
                 response_stream = litellm.completion(
                     model=self.model_name,
                     messages=conversation,
@@ -873,6 +873,38 @@ class AgentRunner:
                 error_msg = f"Agent execution error: {str(e)}"
                 yield AgentEvent(type="error", data=error_msg)
                 return error_msg
+
+        # Iteration budget exhausted while the model was still calling tools:
+        # force a final answer from everything gathered instead of returning
+        # a placeholder.
+        yield AgentEvent(type="status", data="Composing final answer...")
+        conversation.append(
+            {
+                "role": "user",
+                "content": (
+                    "Stop calling tools. Using everything gathered above, "
+                    "give the best final answer to my original request now."
+                ),
+            }
+        )
+        try:
+            response = litellm.completion(
+                model=self.model_name,
+                messages=conversation,
+                temperature=0.2,
+                stream=False,
+                **completion_kwargs,
+            )
+            content = response.choices[0].message.content or ""
+            content = re.sub(
+                r"<(?:think|thought|reasoning)>.*?(?:</(?:think|thought|reasoning)>|$)",
+                "",
+                content,
+                flags=re.DOTALL | re.IGNORECASE,
+            ).strip()
+            final_response = content or final_response
+        except Exception:
+            pass
 
         fallback_msg = final_response or "Completed tool operations."
         yield AgentEvent(type="final_answer", data=fallback_msg)
