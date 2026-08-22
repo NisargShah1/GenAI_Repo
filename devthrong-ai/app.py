@@ -251,6 +251,25 @@ def render_file_refs(text: str, key: str):
             st.rerun()
 
 
+def render_step_events(events):
+    """Render reasoning/tool steps inside a single container."""
+    for event in events:
+        kind = event.get("type")
+        if kind == "reasoning":
+            st.markdown("**\U0001F4AD Reasoning**")
+            st.markdown(event.get("content", ""))
+        elif kind == "tool_call":
+            st.markdown(f"**\u26A1 Executed `{event.get('tool_name', 'tool')}`**")
+            st.write("Inputs:", event.get("tool_args", {}))
+        elif kind == "tool_result":
+            st.markdown(f"**\u2705 Result: `{event.get('tool_name', 'tool')}`**")
+            st.json(event.get("result", {}), expanded=False)
+        else:  # legacy tool_events entries
+            st.markdown(f"**\U0001F6E0 `{event.get('tool_name', 'tool')}`**")
+            st.write("Inputs:", event.get("tool_args", {}))
+            st.json(event.get("result", {}), expanded=False)
+
+
 def render_file_viewer(container):
     """Side panel showing the full file with the referenced content highlighted."""
     path = st.session_state.get("view_file")
@@ -543,24 +562,11 @@ else:
 for msg_index, msg in enumerate(st.session_state.messages):
     with chat_col.chat_message(msg["role"], avatar="🧑‍💻" if msg["role"] == "user" else "🤖"):
         render_kg_retrieval(msg.get("kg_retrieval"))
-        # Render intermediate events (reasoning, tool calls, tool results)
-        if "events" in msg and msg["events"]:
-            for event in msg["events"]:
-                if event.get("type") == "reasoning":
-                    with st.expander("💭 Model Reasoning", expanded=False):
-                        st.markdown(event.get("content", ""))
-                elif event.get("type") == "tool_call":
-                    with st.expander(f"⚡ Executed `{event.get('tool_name', 'tool')}`", expanded=False):
-                        st.write("**Inputs:**", event.get("tool_args", {}))
-                elif event.get("type") == "tool_result":
-                    with st.expander(f"✅ Result: `{event.get('tool_name', 'tool')}`", expanded=False):
-                        st.json(event.get("result", {}))
-        elif "tool_events" in msg and msg["tool_events"]:
-            for event in msg["tool_events"]:
-                with st.expander(f"🛠️ Tool Call: `{event['tool_name']}`", expanded=False):
-                    st.write("**Arguments:**", event.get("tool_args", {}))
-                    st.write("**Result:**")
-                    st.json(event.get("result", {}))
+        # All intermediate steps (reasoning, tool calls, results) in one panel
+        step_events = msg.get("events") or msg.get("tool_events") or []
+        if step_events:
+            with st.expander(f"\U0001F9E0 Steps ({len(step_events)})", expanded=False):
+                render_step_events(step_events)
         if msg.get("content"):
             st.markdown(msg["content"])
             render_file_refs(msg["content"], key=f"refs_{msg_index}")
@@ -606,27 +612,26 @@ if prompt_input:
         render_kg_retrieval(kg_payload)
         events_recorded = []
         status_placeholder = st.empty()
-        
-        # Track active expanders to dynamically collapse them
-        active_reasoning = {"ph": None, "text": "", "collapsed": False}
-        active_tool = {"ph": None, "name": "", "args": {}}
+
+        # All intermediate steps stream into one status box that collapses
+        # into a single panel once the final answer arrives.
+        steps_slot = st.empty()
         answer_placeholder = st.empty()
         accumulated_answer = ""
+        live = {"steps": None, "count": 0, "reasoning_ph": None, "reasoning_text": ""}
 
-        def collapse_active_reasoning():
-            if active_reasoning["ph"] is not None and not active_reasoning["collapsed"]:
-                with active_reasoning["ph"].container():
-                    with st.expander("💭 Model Reasoning", expanded=False):
-                        st.markdown(active_reasoning["text"])
-                active_reasoning["collapsed"] = True
-                active_reasoning["ph"] = None
+        def steps_box():
+            if live["steps"] is None:
+                live["steps"] = steps_slot.status("\U0001F9E0 Working through steps...", expanded=True)
+            return live["steps"]
 
-        def collapse_active_tool():
-            if active_tool["ph"] is not None:
-                with active_tool["ph"].container():
-                    with st.expander(f"⚡ Executed `{active_tool['name']}`", expanded=False):
-                        st.write("**Inputs:**", active_tool["args"])
-                active_tool["ph"] = None
+        def finish_reasoning():
+            if live["reasoning_ph"] is not None:
+                live["reasoning_ph"].markdown("**\U0001F4AD Reasoning**\n\n" + live["reasoning_text"])
+                if live["reasoning_text"]:
+                    events_recorded.append({"type": "reasoning", "content": live["reasoning_text"]})
+                live["reasoning_ph"] = None
+                live["reasoning_text"] = ""
 
         # Prepare full context including tool call/result history
         context_messages = build_context_messages(st.session_state.messages)
@@ -638,61 +643,37 @@ if prompt_input:
                 status_placeholder.info(f"⏳ {event.data}")
             elif event.type == "reasoning_chunk":
                 status_placeholder.empty()
-                # Initialize or stream into active reasoning container
-                if active_reasoning["ph"] is None:
-                    active_reasoning["ph"] = st.empty()
-                    active_reasoning["text"] = ""
-                    active_reasoning["collapsed"] = False
-
-                active_reasoning["text"] += event.data
-                with active_reasoning["ph"].container():
-                    with st.expander("💭 Model Reasoning", expanded=True):
-                        st.markdown(active_reasoning["text"] + " ▌")
+                if live["reasoning_ph"] is None:
+                    with steps_box():
+                        live["reasoning_ph"] = st.empty()
+                    live["reasoning_text"] = ""
+                    live["count"] += 1
+                live["reasoning_text"] += event.data
+                live["reasoning_ph"].markdown(
+                    "**\U0001F4AD Reasoning**\n\n" + live["reasoning_text"] + " ▌"
+                )
 
             elif event.type == "reasoning_end":
-                # Finalize reasoning text inside the open container (remove blinking cursor)
-                if active_reasoning["ph"] is not None and not active_reasoning["collapsed"]:
-                    with active_reasoning["ph"].container():
-                        with st.expander("💭 Model Reasoning", expanded=True):
-                            st.markdown(active_reasoning["text"])
-
-                if active_reasoning["text"]:
-                    events_recorded.append({
-                        "type": "reasoning",
-                        "content": active_reasoning["text"]
-                    })
+                finish_reasoning()
 
             elif event.type == "reasoning":  # Fallback for full reasoning event
                 status_placeholder.empty()
-                collapse_active_reasoning()
-                collapse_active_tool()
-
-                r_ph = st.empty()
-                active_reasoning["ph"] = r_ph
-                active_reasoning["text"] = event.data
-                active_reasoning["collapsed"] = False
-                with r_ph.container():
-                    with st.expander("💭 Model Reasoning", expanded=True):
-                        st.markdown(event.data)
-
+                finish_reasoning()
+                with steps_box():
+                    st.markdown("**\U0001F4AD Reasoning**")
+                    st.markdown(event.data)
+                live["count"] += 1
                 events_recorded.append({
                     "type": "reasoning",
                     "content": event.data
                 })
             elif event.type == "tool_call":
                 status_placeholder.empty()
-                # Immediately collapse the reasoning block when a tool call happens!
-                collapse_active_reasoning()
-                collapse_active_tool()
-
-                t_ph = st.empty()
-                active_tool["ph"] = t_ph
-                active_tool["name"] = event.tool_name
-                active_tool["args"] = event.tool_args
-                with t_ph.container():
-                    with st.expander(f"⚡ Executing `{event.tool_name}`...", expanded=True):
-                        st.write("**Inputs:**", event.tool_args)
-
+                finish_reasoning()
+                with steps_box():
+                    st.markdown(f"**\u26A1 Executed `{event.tool_name}`**")
+                    st.write("Inputs:", event.tool_args)
+                live["count"] += 1
                 events_recorded.append({
                     "type": "tool_call",
                     "tool_name": event.tool_name,
@@ -700,12 +681,9 @@ if prompt_input:
                     "tool_call_id": event.tool_call_id,
                 })
             elif event.type == "tool_result":
-                # Tool execution finished, collapse the execution expander
-                collapse_active_tool()
-
-                with st.expander(f"✅ Result: `{event.tool_name}`", expanded=False):
-                    st.json(event.data)
-
+                with steps_box():
+                    st.markdown(f"**\u2705 Result: `{event.tool_name}`**")
+                    st.json(event.data, expanded=False)
                 events_recorded.append({
                     "type": "tool_result",
                     "tool_name": event.tool_name,
@@ -714,33 +692,30 @@ if prompt_input:
                 })
             elif event.type == "content_chunk":
                 status_placeholder.empty()
-                # When final answer starts streaming, collapse reasoning!
-                collapse_active_reasoning()
-                collapse_active_tool()
-
+                finish_reasoning()
                 accumulated_answer += event.data
                 answer_placeholder.markdown(accumulated_answer + " ▌")
 
             elif event.type == "final_answer":
                 status_placeholder.empty()
-                # Collapse any open reasoning or tool expanders when done
-                collapse_active_reasoning()
-                collapse_active_tool()
-
+                finish_reasoning()
                 final_text = event.data
                 answer_placeholder.markdown(final_text)
 
             elif event.type == "error":
                 status_placeholder.empty()
-                collapse_active_reasoning()
-                collapse_active_tool()
-
+                finish_reasoning()
                 st.error(f"❌ {event.data}")
                 final_text = f"An error occurred: {event.data}"
 
-        # Ensure all are collapsed when turn finishes
-        collapse_active_reasoning()
-        collapse_active_tool()
+        # Collapse every intermediate step into one panel when the turn ends
+        finish_reasoning()
+        if live["steps"] is not None:
+            live["steps"].update(
+                label=f"\U0001F9E0 Steps ({live['count']})",
+                state="complete",
+                expanded=False,
+            )
         if final_text:
             answer_placeholder.markdown(final_text)
             render_file_refs(final_text, key="refs_live")
