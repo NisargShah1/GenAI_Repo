@@ -1,4 +1,6 @@
 import os
+import re
+import html
 import json
 import time
 import requests
@@ -7,6 +9,8 @@ from pathlib import Path
 import config
 from agent.runner import AgentRunner, AgentEvent
 from agent.adk_agent import get_tool_metadata
+from knowledge_graph import Neo4jUnavailableError, get_store, ingest_folder, reset_store
+from knowledge_graph.retrieval import build_context_prompt, retrieve_context
 
 # Page configuration
 st.set_page_config(
@@ -75,6 +79,93 @@ def check_ollama_status(url: str):
     except Exception:
         return False, []
 
+def apply_neo4j_settings(
+    uri: str,
+    user: str,
+    password: str,
+    database: str,
+    trust_all_certificates: bool = False,
+):
+    """Point the shared Neo4j store at the settings entered in the sidebar."""
+    changed = (
+        config.NEO4J_URI != uri
+        or config.NEO4J_USER != user
+        or config.NEO4J_PASSWORD != password
+        or config.NEO4J_DATABASE != database
+        or config.NEO4J_TRUST_ALL_CERTIFICATES != trust_all_certificates
+    )
+    config.NEO4J_URI = uri
+    config.NEO4J_USER = user
+    config.NEO4J_PASSWORD = password
+    config.NEO4J_DATABASE = database
+    config.NEO4J_TRUST_ALL_CERTIFICATES = trust_all_certificates
+    if changed:
+        reset_store()
+
+
+def render_kg_retrieval(payload):
+    """Show which files, paths, and excerpts the graph returned for a question."""
+    if not payload:
+        return
+
+    if payload.get("error"):
+        st.warning(f"🕸️ Knowledge graph unavailable: {payload['error']}")
+        return
+
+    chunks = payload.get("chunks", [])
+    if not chunks:
+        return
+
+    files = []
+    for chunk in chunks:
+        if chunk["file_path"] not in files:
+            files.append(chunk["file_path"])
+
+    label = (
+        f"🕸️ Knowledge Graph Context — {len(chunks)} excerpt(s) "
+        f"from {len(files)} file(s)"
+    )
+    with st.expander(label, expanded=False):
+        matched_dirs = payload.get("matched_directories", [])
+        if matched_dirs:
+            st.caption("**Matched directories**")
+            st.dataframe(
+                [
+                    {"directory": item["path"], "score": item["score"]}
+                    for item in matched_dirs
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        st.caption("**Retrieved files & paths**")
+        st.dataframe(
+            [
+                {
+                    "file": chunk["file_name"],
+                    "path": chunk["file_path"],
+                    "directory": chunk["directory"],
+                    "indexed_root": chunk["root"],
+                    "lines": f"{chunk['start_line']}-{chunk['end_line']}",
+                    "matched_by": chunk["match_reason"],
+                    "score": chunk["score"],
+                }
+                for chunk in chunks
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.caption("**Context passed to the LLM**")
+        for index, chunk in enumerate(chunks, start=1):
+            st.markdown(
+                f"**[{index}] `{chunk['file_path']}`** "
+                f"(lines {chunk['start_line']}-{chunk['end_line']}, "
+                f"{chunk['match_reason']}, score {chunk['score']})"
+            )
+            st.code(chunk["text"], language=None)
+
+
 def build_context_messages(messages):
     """
     Build LLM-compatible conversation history including tool calls and results.
@@ -135,12 +226,117 @@ def build_context_messages(messages):
                     context.append({"role": "assistant", "content": m["content"]})
     return context
 
+FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+
+
+def file_refs_in(text: str):
+    """Backticked tokens in the text that resolve to real files in the workspace."""
+    refs = []
+    for token in INLINE_CODE_RE.findall(text or ""):
+        path = Path(token.strip())
+        if not path.is_absolute():
+            path = Path(st.session_state.workspace_dir) / path
+        if path.is_file() and str(path) not in refs:
+            refs.append(str(path))
+    return refs
+
+
+def render_file_refs(text: str, key: str):
+    """Clickable buttons for files referenced in a message; open the side viewer."""
+    for i, ref in enumerate(file_refs_in(text)):
+        if st.button(f"\U0001F4C4 {Path(ref).name}", key=f"{key}_{i}", help=ref):
+            st.session_state.view_file = ref
+            st.session_state.view_snippet = text or ""
+            st.rerun()
+
+
+def render_step_events(events):
+    """Render reasoning/tool steps inside a single container."""
+    for event in events:
+        kind = event.get("type")
+        if kind == "reasoning":
+            st.markdown("**\U0001F4AD Reasoning**")
+            st.markdown(event.get("content", ""))
+        elif kind == "tool_call":
+            st.markdown(f"**\u26A1 Executed `{event.get('tool_name', 'tool')}`**")
+            st.write("Inputs:", event.get("tool_args", {}))
+        elif kind == "tool_result":
+            st.markdown(f"**\u2705 Result: `{event.get('tool_name', 'tool')}`**")
+            st.json(event.get("result", {}), expanded=False)
+        else:  # legacy tool_events entries
+            st.markdown(f"**\U0001F6E0 `{event.get('tool_name', 'tool')}`**")
+            st.write("Inputs:", event.get("tool_args", {}))
+            st.json(event.get("result", {}), expanded=False)
+
+
+def render_file_viewer(container):
+    """Side panel showing the full file with the referenced content highlighted."""
+    path = st.session_state.get("view_file")
+    with container:
+        title_col, close_col = st.columns([5, 1])
+        title_col.markdown(f"**\U0001F4C4 `{path}`**")
+        if close_col.button("\u2716", key="close_viewer", help="Close file viewer"):
+            st.session_state.view_file = None
+            st.rerun()
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            st.error(f"Cannot read file: {exc}")
+            return
+        # Highlight the first code block from the message that appears in the file.
+        start = end = -1
+        for block in FENCED_BLOCK_RE.findall(st.session_state.get("view_snippet") or ""):
+            block = block.strip("\n")
+            found = text.find(block) if block else -1
+            if found != -1:
+                start, end = found, found + len(block)
+                break
+        if start == -1:
+            st.code(text, language=None, line_numbers=True)
+        else:
+            st.caption(
+                f"Highlighted lines {text.count(chr(10), 0, start) + 1}"
+                f"-{text.count(chr(10), 0, end) + 1}"
+            )
+            body = (
+                html.escape(text[:start])
+                + "<mark>" + html.escape(text[start:end]) + "</mark>"
+                + html.escape(text[end:])
+            )
+            st.markdown(
+                f"<pre style='max-height:75vh;overflow:auto;font-size:0.8rem'>{body}</pre>",
+                unsafe_allow_html=True,
+            )
+
+
 # Initialize session state
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
 if "workspace_dir" not in st.session_state:
     st.session_state.workspace_dir = config.DEFAULT_WORKSPACE_DIR
+
+if "kg_settings" not in st.session_state:
+    st.session_state.kg_settings = {
+        "uri": config.NEO4J_URI,
+        "user": config.NEO4J_USER,
+        "password": config.NEO4J_PASSWORD,
+        "database": config.NEO4J_DATABASE,
+        "trust_all_certificates": config.NEO4J_TRUST_ALL_CERTIFICATES,
+    }
+
+if "kg_use_context" not in st.session_state:
+    st.session_state.kg_use_context = config.KG_AUTO_CONTEXT
+
+if "kg_max_chunks" not in st.session_state:
+    st.session_state.kg_max_chunks = config.KG_MAX_CONTEXT_CHUNKS
+
+if "kg_folder_input" not in st.session_state:
+    st.session_state.kg_folder_input = str(config.DEFAULT_WORKSPACE_DIR)
+
+if "kg_last_ingestion" not in st.session_state:
+    st.session_state.kg_last_ingestion = None
 
 # Sidebar
 with st.sidebar:
@@ -167,11 +363,16 @@ with st.sidebar:
     # Add Gemini option
     available_model_options.append("gemini/gemini-2.5-flash")
 
+    # Optional Vertex AI Gemini: shown only when GOOGLE_APPLICATION_CREDENTIALS
+    # (service-account JSON key file) and GOOGLE_CLOUD_PROJECT are configured.
+    if config.vertex_ai_configured():
+        available_model_options.append(config.DEFAULT_VERTEX_GEMINI_MODEL)
+
     selected_model = st.selectbox(
         "Select Model / Engine:",
         options=available_model_options,
         index=0,
-        help="Select local Ollama model or Google Gemini"
+        help="Select local Ollama model, Google Gemini, or Vertex AI Gemini"
     )
 
     # Workspace directory selector
@@ -184,6 +385,138 @@ with st.sidebar:
     )
     if workspace_input != st.session_state.workspace_dir:
         st.session_state.workspace_dir = workspace_input
+
+    # Knowledge Graph (Neo4j)
+    st.markdown("---")
+    st.markdown("### 🕸️ Knowledge Graph (Neo4j)")
+
+    with st.expander("🔌 Connection settings", expanded=False):
+        kg_uri = st.text_input("Bolt URI", value=st.session_state.kg_settings["uri"])
+        kg_user = st.text_input("User", value=st.session_state.kg_settings["user"])
+        kg_password = st.text_input(
+            "Password",
+            value=st.session_state.kg_settings["password"],
+            type="password",
+        )
+        kg_database = st.text_input(
+            "Database", value=st.session_state.kg_settings["database"]
+        )
+        kg_trust_all = st.checkbox(
+            "Trust all TLS certificates",
+            value=st.session_state.kg_settings["trust_all_certificates"],
+            help=(
+                "Keep the connection encrypted but skip certificate "
+                "verification. Use when a proxy or antivirus intercepts TLS "
+                "and causes SSLCertVerificationError."
+            ),
+        )
+        st.session_state.kg_settings = {
+            "uri": kg_uri,
+            "user": kg_user,
+            "password": kg_password,
+            "database": kg_database,
+            "trust_all_certificates": kg_trust_all,
+        }
+
+    apply_neo4j_settings(**st.session_state.kg_settings)
+
+    kg_status = get_store().verify_connection()
+    if kg_status.get("connected"):
+        st.markdown(
+            f'<span class="status-badge-ok">🟢 Neo4j Connected ({config.NEO4J_URI})</span>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            '<span class="status-badge-err">🔴 Neo4j Offline</span>',
+            unsafe_allow_html=True,
+        )
+        st.caption(kg_status.get("error", "Unknown connection error."))
+
+    st.text_input(
+        "Folder to add to the graph:",
+        key="kg_folder_input",
+        help="Absolute path (or path relative to the workspace root) of a folder to index.",
+    )
+
+    index_col, refresh_col = st.columns(2)
+    with index_col:
+        start_indexing = st.button("➕ Index Folder", use_container_width=True)
+    with refresh_col:
+        refresh_graph = st.button("🔄 Refresh Stats", use_container_width=True)
+
+    if start_indexing:
+        folder = st.session_state.kg_folder_input.strip()
+        if not folder:
+            st.warning("Enter a folder path first.")
+        else:
+            progress = st.empty()
+
+            def _on_progress(stage, payload):
+                progress.info(f"⏳ {stage}: {payload}")
+
+            try:
+                with st.spinner(f"Indexing `{folder}` into Neo4j..."):
+                    ingestion = ingest_folder(
+                        folder, progress_callback=_on_progress
+                    )
+                progress.empty()
+                st.session_state.kg_last_ingestion = ingestion.as_dict()
+                st.success(
+                    f"Indexed `{ingestion.root}`: {ingestion.directories} folders, "
+                    f"{ingestion.files} files, {ingestion.chunks} chunks."
+                )
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                progress.empty()
+                st.error(f"❌ {exc}")
+            except Neo4jUnavailableError as exc:
+                progress.empty()
+                st.error(f"❌ Neo4j error: {exc}")
+
+    if st.session_state.kg_last_ingestion:
+        with st.expander("📥 Last indexing run", expanded=False):
+            st.json(st.session_state.kg_last_ingestion)
+
+    if kg_status.get("connected") or refresh_graph:
+        try:
+            store = get_store()
+            stats = store.graph_stats()
+            st.caption(
+                f"Graph: **{stats.get('directories', 0)}** folders · "
+                f"**{stats.get('files', 0)}** files · "
+                f"**{stats.get('chunks', 0)}** chunks"
+            )
+
+            roots = store.list_roots()
+            if roots:
+                st.markdown("**Indexed folders**")
+                for root in roots:
+                    root_col, delete_col = st.columns([4, 1])
+                    with root_col:
+                        st.caption(
+                            f"`{root['path']}` — {root['files']} files, "
+                            f"{root['directories']} folders"
+                        )
+                    with delete_col:
+                        if st.button("🗑️", key=f"kg_delete_{root['path']}"):
+                            store.delete_root(root["path"])
+                            st.rerun()
+            else:
+                st.caption("No folders indexed yet.")
+        except Neo4jUnavailableError as exc:
+            st.caption(f"Graph stats unavailable: {exc}")
+
+    st.session_state.kg_use_context = st.checkbox(
+        "Attach graph context to questions",
+        value=st.session_state.kg_use_context,
+        help="Retrieve relevant files from the graph and pass them to the LLM as context.",
+    )
+    st.session_state.kg_max_chunks = st.slider(
+        "Max context excerpts",
+        min_value=1,
+        max_value=20,
+        value=st.session_state.kg_max_chunks,
+    )
 
     # Active Tools Panel
     st.markdown("---")
@@ -218,29 +551,25 @@ if not st.session_state.messages:
         if st.button("🌐 Google Web Search for Qwen", use_container_width=True):
             st.session_state.quick_prompt = "Perform a web search using Google to find recent features, capabilities, and benchmarks of Qwen 2.5 and Qwen 3.5."
 
+# Side file viewer: opens when a file reference in the chat is clicked
+if st.session_state.get("view_file"):
+    chat_col, viewer_col = st.columns([3, 2], gap="medium")
+    render_file_viewer(viewer_col)
+else:
+    chat_col = st.container()
+
 # Render Chat History
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"], avatar="🧑‍💻" if msg["role"] == "user" else "🤖"):
-        # Render intermediate events (reasoning, tool calls, tool results)
-        if "events" in msg and msg["events"]:
-            for event in msg["events"]:
-                if event.get("type") == "reasoning":
-                    with st.expander("💭 Model Reasoning", expanded=False):
-                        st.markdown(event.get("content", ""))
-                elif event.get("type") == "tool_call":
-                    with st.expander(f"⚡ Executed `{event.get('tool_name', 'tool')}`", expanded=False):
-                        st.write("**Inputs:**", event.get("tool_args", {}))
-                elif event.get("type") == "tool_result":
-                    with st.expander(f"✅ Result: `{event.get('tool_name', 'tool')}`", expanded=False):
-                        st.json(event.get("result", {}))
-        elif "tool_events" in msg and msg["tool_events"]:
-            for event in msg["tool_events"]:
-                with st.expander(f"🛠️ Tool Call: `{event['tool_name']}`", expanded=False):
-                    st.write("**Arguments:**", event.get("tool_args", {}))
-                    st.write("**Result:**")
-                    st.json(event.get("result", {}))
+for msg_index, msg in enumerate(st.session_state.messages):
+    with chat_col.chat_message(msg["role"], avatar="🧑‍💻" if msg["role"] == "user" else "🤖"):
+        render_kg_retrieval(msg.get("kg_retrieval"))
+        # All intermediate steps (reasoning, tool calls, results) in one panel
+        step_events = msg.get("events") or msg.get("tool_events") or []
+        if step_events:
+            with st.expander(f"\U0001F9E0 Steps ({len(step_events)})", expanded=False):
+                render_step_events(step_events)
         if msg.get("content"):
             st.markdown(msg["content"])
+            render_file_refs(msg["content"], key=f"refs_{msg_index}")
 
 # Handle Input
 prompt_input = st.chat_input("Ask your agent to read files, search code, count occurrences, or search the web...")
@@ -253,40 +582,56 @@ if "quick_prompt" in st.session_state and st.session_state.quick_prompt:
 if prompt_input:
     # Append User Message
     st.session_state.messages.append({"role": "user", "content": prompt_input})
-    with st.chat_message("user", avatar="🧑‍💻"):
+    with chat_col.chat_message("user", avatar="🧑‍💻"):
         st.markdown(prompt_input)
+
+    # Retrieve knowledge graph context for this question
+    kg_payload = None
+    kg_context_prompt = ""
+    if st.session_state.kg_use_context:
+        with st.spinner("🕸️ Searching the knowledge graph..."):
+            try:
+                retrieval = retrieve_context(
+                    prompt_input,
+                    max_chunks=st.session_state.kg_max_chunks,
+                )
+                kg_payload = retrieval.as_dict()
+                kg_context_prompt = build_context_prompt(retrieval)
+            except Neo4jUnavailableError as exc:
+                kg_payload = {"error": str(exc)}
 
     # Initialize Runner
     runner = AgentRunner(
         model_name=selected_model,
-        workspace_dir=st.session_state.workspace_dir
+        workspace_dir=st.session_state.workspace_dir,
+        extra_context=kg_context_prompt or None,
     )
 
     # Assistant response stream
-    with st.chat_message("assistant", avatar="🤖"):
+    with chat_col.chat_message("assistant", avatar="🤖"):
+        render_kg_retrieval(kg_payload)
         events_recorded = []
         status_placeholder = st.empty()
-        
-        # Track active expanders to dynamically collapse them
-        active_reasoning = {"ph": None, "text": "", "collapsed": False}
-        active_tool = {"ph": None, "name": "", "args": {}}
+
+        # All intermediate steps stream into one status box that collapses
+        # into a single panel once the final answer arrives.
+        steps_slot = st.empty()
         answer_placeholder = st.empty()
         accumulated_answer = ""
+        live = {"steps": None, "count": 0, "reasoning_ph": None, "reasoning_text": ""}
 
-        def collapse_active_reasoning():
-            if active_reasoning["ph"] is not None and not active_reasoning["collapsed"]:
-                with active_reasoning["ph"].container():
-                    with st.expander("💭 Model Reasoning", expanded=False):
-                        st.markdown(active_reasoning["text"])
-                active_reasoning["collapsed"] = True
-                active_reasoning["ph"] = None
+        def steps_box():
+            if live["steps"] is None:
+                live["steps"] = steps_slot.status("\U0001F9E0 Working through steps...", expanded=True)
+            return live["steps"]
 
-        def collapse_active_tool():
-            if active_tool["ph"] is not None:
-                with active_tool["ph"].container():
-                    with st.expander(f"⚡ Executed `{active_tool['name']}`", expanded=False):
-                        st.write("**Inputs:**", active_tool["args"])
-                active_tool["ph"] = None
+        def finish_reasoning():
+            if live["reasoning_ph"] is not None:
+                live["reasoning_ph"].markdown("**\U0001F4AD Reasoning**\n\n" + live["reasoning_text"])
+                if live["reasoning_text"]:
+                    events_recorded.append({"type": "reasoning", "content": live["reasoning_text"]})
+                live["reasoning_ph"] = None
+                live["reasoning_text"] = ""
 
         # Prepare full context including tool call/result history
         context_messages = build_context_messages(st.session_state.messages)
@@ -298,61 +643,37 @@ if prompt_input:
                 status_placeholder.info(f"⏳ {event.data}")
             elif event.type == "reasoning_chunk":
                 status_placeholder.empty()
-                # Initialize or stream into active reasoning container
-                if active_reasoning["ph"] is None:
-                    active_reasoning["ph"] = st.empty()
-                    active_reasoning["text"] = ""
-                    active_reasoning["collapsed"] = False
-
-                active_reasoning["text"] += event.data
-                with active_reasoning["ph"].container():
-                    with st.expander("💭 Model Reasoning", expanded=True):
-                        st.markdown(active_reasoning["text"] + " ▌")
+                if live["reasoning_ph"] is None:
+                    with steps_box():
+                        live["reasoning_ph"] = st.empty()
+                    live["reasoning_text"] = ""
+                    live["count"] += 1
+                live["reasoning_text"] += event.data
+                live["reasoning_ph"].markdown(
+                    "**\U0001F4AD Reasoning**\n\n" + live["reasoning_text"] + " ▌"
+                )
 
             elif event.type == "reasoning_end":
-                # Finalize reasoning text inside the open container (remove blinking cursor)
-                if active_reasoning["ph"] is not None and not active_reasoning["collapsed"]:
-                    with active_reasoning["ph"].container():
-                        with st.expander("💭 Model Reasoning", expanded=True):
-                            st.markdown(active_reasoning["text"])
-
-                if active_reasoning["text"]:
-                    events_recorded.append({
-                        "type": "reasoning",
-                        "content": active_reasoning["text"]
-                    })
+                finish_reasoning()
 
             elif event.type == "reasoning":  # Fallback for full reasoning event
                 status_placeholder.empty()
-                collapse_active_reasoning()
-                collapse_active_tool()
-
-                r_ph = st.empty()
-                active_reasoning["ph"] = r_ph
-                active_reasoning["text"] = event.data
-                active_reasoning["collapsed"] = False
-                with r_ph.container():
-                    with st.expander("💭 Model Reasoning", expanded=True):
-                        st.markdown(event.data)
-
+                finish_reasoning()
+                with steps_box():
+                    st.markdown("**\U0001F4AD Reasoning**")
+                    st.markdown(event.data)
+                live["count"] += 1
                 events_recorded.append({
                     "type": "reasoning",
                     "content": event.data
                 })
             elif event.type == "tool_call":
                 status_placeholder.empty()
-                # Immediately collapse the reasoning block when a tool call happens!
-                collapse_active_reasoning()
-                collapse_active_tool()
-
-                t_ph = st.empty()
-                active_tool["ph"] = t_ph
-                active_tool["name"] = event.tool_name
-                active_tool["args"] = event.tool_args
-                with t_ph.container():
-                    with st.expander(f"⚡ Executing `{event.tool_name}`...", expanded=True):
-                        st.write("**Inputs:**", event.tool_args)
-
+                finish_reasoning()
+                with steps_box():
+                    st.markdown(f"**\u26A1 Executed `{event.tool_name}`**")
+                    st.write("Inputs:", event.tool_args)
+                live["count"] += 1
                 events_recorded.append({
                     "type": "tool_call",
                     "tool_name": event.tool_name,
@@ -360,12 +681,9 @@ if prompt_input:
                     "tool_call_id": event.tool_call_id,
                 })
             elif event.type == "tool_result":
-                # Tool execution finished, collapse the execution expander
-                collapse_active_tool()
-
-                with st.expander(f"✅ Result: `{event.tool_name}`", expanded=False):
-                    st.json(event.data)
-
+                with steps_box():
+                    st.markdown(f"**\u2705 Result: `{event.tool_name}`**")
+                    st.json(event.data, expanded=False)
                 events_recorded.append({
                     "type": "tool_result",
                     "tool_name": event.tool_name,
@@ -374,39 +692,38 @@ if prompt_input:
                 })
             elif event.type == "content_chunk":
                 status_placeholder.empty()
-                # When final answer starts streaming, collapse reasoning!
-                collapse_active_reasoning()
-                collapse_active_tool()
-
+                finish_reasoning()
                 accumulated_answer += event.data
                 answer_placeholder.markdown(accumulated_answer + " ▌")
 
             elif event.type == "final_answer":
                 status_placeholder.empty()
-                # Collapse any open reasoning or tool expanders when done
-                collapse_active_reasoning()
-                collapse_active_tool()
-
+                finish_reasoning()
                 final_text = event.data
                 answer_placeholder.markdown(final_text)
 
             elif event.type == "error":
                 status_placeholder.empty()
-                collapse_active_reasoning()
-                collapse_active_tool()
-
+                finish_reasoning()
                 st.error(f"❌ {event.data}")
                 final_text = f"An error occurred: {event.data}"
 
-        # Ensure all are collapsed when turn finishes
-        collapse_active_reasoning()
-        collapse_active_tool()
+        # Collapse every intermediate step into one panel when the turn ends
+        finish_reasoning()
+        if live["steps"] is not None:
+            live["steps"].update(
+                label=f"\U0001F9E0 Steps ({live['count']})",
+                state="complete",
+                expanded=False,
+            )
         if final_text:
             answer_placeholder.markdown(final_text)
+            render_file_refs(final_text, key="refs_live")
 
         # Save assistant message to history
         st.session_state.messages.append({
             "role": "assistant",
             "content": final_text,
-            "events": events_recorded
+            "events": events_recorded,
+            "kg_retrieval": kg_payload,
         })

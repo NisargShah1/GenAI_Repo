@@ -1,4 +1,5 @@
 import inspect
+import platform
 from typing import List, Callable, Dict, Any, Optional
 
 import config
@@ -11,18 +12,34 @@ from tools.system_tools import (
     write_file,
     update_file,
     edit_file,
+    multi_edit_file,
+    create_directory,
+    delete_path,
+    move_path,
+    copy_path,
+    get_system_info,
+    run_command,
+    default_shell,
 )
 from tools.web_search_tools import google_web_search
+from tools.knowledge_graph_tools import (
+    search_knowledge_graph,
+    list_knowledge_graph_folders,
+)
 
 
 # Keep this instruction deliberately small: tool descriptions carry the details.
-AGENT_SYSTEM_INSTRUCTION = """
-Use the most specific available tool. Never invent or concatenate tool names.
-File routing: read_file=read content; find_files=find by filename; list_directory=list folders/files;
-search_and_count=exact content search; fuzzy_search_content=fuzzy content search;
-write_file=create new file; edit_file=targeted existing-file edit; update_file=whole/larger replacement.
-Call multiple tools separately when needed. Inspect before editing when location/content is unclear.
-Return concise, accurate Markdown.
+AGENT_SYSTEM_INSTRUCTION = f"""
+You are a coding agent. Work in a loop until the user's goal is fully achieved:
+1. Reason: restate the goal and what is still missing.
+2. Think: check what the last tool results tell you.
+3. Plan: pick the smallest next step and the exact tool for it.
+4. Act: call that tool; request independent tools together (they run in parallel).
+Repeat the loop on every turn. Do not stop or answer until the goal is achieved;
+only then reply with a concise, accurate Markdown answer.
+Use the most specific available tool; never invent or concatenate tool names.
+Inspect before editing when the location or content is unclear. Never delete outside what was asked.
+Host: {platform.system()}, shell {default_shell()} - write commands in that shell's syntax.
 """.strip()
 
 
@@ -36,8 +53,17 @@ def get_available_tools() -> List[Callable]:
         fuzzy_search_content,
         write_file,
         edit_file,
+        multi_edit_file,
         update_file,
+        create_directory,
+        move_path,
+        copy_path,
+        delete_path,
+        run_command,
+        get_system_info,
         google_web_search,
+        search_knowledge_graph,
+        list_knowledge_graph_folders,
     ]
 
 

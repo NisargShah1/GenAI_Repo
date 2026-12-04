@@ -25,10 +25,12 @@ class AgentRunner:
         model_name: Optional[str] = None,
         workspace_dir: Optional[str] = None,
         system_instruction: Optional[str] = None,
+        extra_context: Optional[str] = None,
     ):
         self.model_name = model_name or config.DEFAULT_OLLAMA_MODEL
         self.workspace_dir = workspace_dir or config.DEFAULT_WORKSPACE_DIR
         self.system_instruction = system_instruction or AGENT_SYSTEM_INSTRUCTION
+        self.extra_context = extra_context
         self.tools_map: Dict[str, Callable] = {
             tool.__name__: tool for tool in get_available_tools()
         }
@@ -129,6 +131,32 @@ class AgentRunner:
         return "string"
 
     @staticmethod
+    def _python_type_to_json_schema(annotation: Any) -> Dict[str, Any]:
+        """
+        Build a JSON-schema fragment for an annotation, including the element
+        type of list parameters so models know what to put in an array.
+        """
+        json_type = AgentRunner._python_type_to_json_type(annotation)
+        schema: Dict[str, Any] = {"type": json_type}
+
+        if json_type != "array":
+            return schema
+
+        inner = annotation
+        if get_origin(inner) is Union:
+            non_none = [arg for arg in get_args(inner) if arg is not type(None)]
+            if len(non_none) == 1:
+                inner = non_none[0]
+
+        item_args = get_args(inner)
+        schema["items"] = (
+            {"type": AgentRunner._python_type_to_json_type(item_args[0])}
+            if item_args
+            else {"type": "string"}
+        )
+        return schema
+
+    @staticmethod
     def _extract_param_docs(doc: str, sig: inspect.Signature) -> Dict[str, str]:
         """
         Extract simple `param: description` entries from tool docstrings.
@@ -141,7 +169,23 @@ class AgentRunner:
         for raw_line in doc.splitlines():
             line = raw_line.strip()
 
-            if not line or line in {"Args:", "Returns:"}:
+            if not line:
+                continue
+
+            # Section headers end the previous parameter description.
+            if line.rstrip(":") in {
+                "Args",
+                "Arguments",
+                "Params",
+                "Parameters",
+                "Returns",
+                "Return",
+                "Raises",
+                "Example",
+                "Examples",
+                "Notes",
+            }:
+                current_param = None
                 continue
 
             # Ignore section bullets such as operation values.
@@ -188,15 +232,20 @@ class AgentRunner:
                 ):
                     continue
 
-                properties[param_name] = {
-                    "type": self._python_type_to_json_type(param.annotation),
-                    "description": param_docs.get(
-                        param_name, f"Parameter `{param_name}`."
-                    ),
-                }
+                param_schema = self._python_type_to_json_schema(param.annotation)
+                param_schema["description"] = param_docs.get(
+                    param_name, f"Parameter `{param_name}`."
+                )
 
                 if param.default is inspect.Parameter.empty:
                     required.append(param_name)
+                elif (
+                    param.default is not None
+                    and "default" not in param_schema["description"].lower()
+                ):
+                    param_schema["description"] += f" Default: {param.default!r}."
+
+                properties[param_name] = param_schema
 
             schemas.append(
                 {
@@ -310,6 +359,55 @@ class AgentRunner:
         return current
 
     @staticmethod
+    def _truncate_tool_content(content: str, limit: Optional[int] = None) -> str:
+        """
+        Bound a tool-result payload so oversized outputs cannot blow past the
+        model context window (which makes Ollama prune the user query).
+        """
+        max_chars = limit or config.MAX_TOOL_RESULT_CHARS
+        if len(content) <= max_chars:
+            return content
+        return (
+            content[:max_chars]
+            + f"\n...[truncated {len(content) - max_chars} characters]"
+        )
+
+    @staticmethod
+    def _is_lost_user_query_error(error: Exception) -> bool:
+        """
+        Detect Ollama's "no user query found in messages" failure, raised by
+        qwen3.x chat templates when server-side pruning drops the user query.
+        """
+        return "no user query found" in str(error).lower()
+
+    def _compact_conversation(
+        self,
+        conversation: List[Dict[str, Any]],
+        tool_limit: int,
+    ) -> List[Dict[str, Any]]:
+        """
+        Shrink conversation history so it fits the context window: truncate
+        tool results harder and keep only system messages plus the turns from
+        the last user query onward.
+        """
+        last_user_index = -1
+        for index, message in enumerate(conversation):
+            if message.get("role") == "user":
+                last_user_index = index
+
+        compacted: List[Dict[str, Any]] = []
+        for index, message in enumerate(conversation):
+            role = message.get("role")
+            if role == "system" or index >= last_user_index:
+                if role == "tool":
+                    message = dict(message)
+                    message["content"] = self._truncate_tool_content(
+                        message.get("content", ""), tool_limit
+                    )
+                compacted.append(message)
+        return compacted
+
+    @staticmethod
     def _normalize_tool_call_id(
         raw_id: Optional[str],
         index: int,
@@ -359,13 +457,15 @@ class AgentRunner:
         self,
         messages: List[Dict[str, str]],
         max_iterations: int = 15,
+        extra_context: Optional[str] = None,
     ) -> Generator[AgentEvent, None, str]:
         """
         Execute a multi-step reasoning/tool-use turn.
 
         Multiple independent tool calls returned by one model response are
         executed concurrently, while their results are returned to the model
-        in the original tool-call order.
+        in the original tool-call order. `extra_context` (for example knowledge
+        graph excerpts) is prepended as an extra system message.
         """
         import litellm
 
@@ -375,7 +475,18 @@ class AgentRunner:
         conversation: List[Dict[str, Any]] = [
             {"role": "system", "content": self.system_instruction}
         ]
-        conversation.extend(messages)
+
+        retrieved_context = extra_context or self.extra_context
+        if retrieved_context:
+            conversation.append({"role": "system", "content": retrieved_context})
+
+        for message in messages:
+            if message.get("role") == "tool":
+                message = dict(message)
+                message["content"] = self._truncate_tool_content(
+                    message.get("content", "")
+                )
+            conversation.append(message)
 
         yield AgentEvent(
             type="status",
@@ -384,6 +495,24 @@ class AgentRunner:
 
         final_response = ""
         iteration = 0
+        compaction_retries = 0
+        is_ollama = "ollama" in self.model_name.lower()
+
+        completion_kwargs: Dict[str, Any] = {}
+        if is_ollama:
+            completion_kwargs["api_base"] = config.OLLAMA_BASE_URL
+            # Ollama defaults to a small context window and silently
+            # prunes messages (including the user query) beyond it.
+            completion_kwargs["num_ctx"] = config.OLLAMA_NUM_CTX
+        elif self.model_name.lower().startswith("vertex_ai/"):
+            # Vertex AI auth: service-account JSON key file plus
+            # project id, both taken from the environment.
+            completion_kwargs["vertex_project"] = config.GOOGLE_CLOUD_PROJECT
+            completion_kwargs["vertex_location"] = config.VERTEX_LOCATION
+            if config.GOOGLE_APPLICATION_CREDENTIALS:
+                completion_kwargs["vertex_credentials"] = (
+                    config.GOOGLE_APPLICATION_CREDENTIALS
+                )
 
         while iteration < max_iterations:
             iteration += 1
@@ -394,13 +523,9 @@ class AgentRunner:
                     messages=conversation,
                     tools=self.tool_schemas or None,
                     tool_choice="auto" if self.tool_schemas else None,
-                    api_base=(
-                        config.OLLAMA_BASE_URL
-                        if "ollama" in self.model_name.lower()
-                        else None
-                    ),
                     temperature=0.2,
                     stream=True,
+                    **completion_kwargs,
                 )
 
                 tool_calls_dict: Dict[int, Dict[str, Any]] = {}
@@ -676,9 +801,11 @@ class AgentRunner:
                                 "role": "tool",
                                 "tool_call_id": tool_item["id"],
                                 "name": tool_item["name"],
-                                "content": json.dumps(
-                                    tool_result,
-                                    ensure_ascii=False,
+                                "content": self._truncate_tool_content(
+                                    json.dumps(
+                                        tool_result,
+                                        ensure_ascii=False,
+                                    )
                                 ),
                             }
                         )
@@ -700,6 +827,21 @@ class AgentRunner:
                 if not final_text and accumulated_content:
                     final_text = accumulated_content.strip()
 
+                # Goal loop: an empty response is not a completed goal.
+                # Nudge the model to continue working instead of stopping.
+                if not final_text:
+                    conversation.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "You returned an empty response. Continue "
+                                "working toward the goal: call the next tool "
+                                "you need, or give the final answer."
+                            ),
+                        }
+                    )
+                    continue
+
                 final_response = final_text
                 yield AgentEvent(
                     type="final_answer",
@@ -708,9 +850,61 @@ class AgentRunner:
                 return final_response
 
             except Exception as e:
+                # Ollama pruned the conversation past its context window and
+                # lost the user query. Compact the history and retry instead
+                # of failing the whole turn.
+                if self._is_lost_user_query_error(e) and compaction_retries < 2:
+                    compaction_retries += 1
+                    iteration -= 1  # Retry does not consume an iteration.
+                    tool_limit = 2_000 if compaction_retries == 1 else 500
+                    conversation = self._compact_conversation(
+                        conversation, tool_limit
+                    )
+                    yield AgentEvent(
+                        type="status",
+                        data=(
+                            "Conversation exceeded the model context window; "
+                            "compacting history and retrying "
+                            f"(attempt {compaction_retries}/2)..."
+                        ),
+                    )
+                    continue
+
                 error_msg = f"Agent execution error: {str(e)}"
                 yield AgentEvent(type="error", data=error_msg)
                 return error_msg
+
+        # Iteration budget exhausted while the model was still calling tools:
+        # force a final answer from everything gathered instead of returning
+        # a placeholder.
+        yield AgentEvent(type="status", data="Composing final answer...")
+        conversation.append(
+            {
+                "role": "user",
+                "content": (
+                    "Stop calling tools. Using everything gathered above, "
+                    "give the best final answer to my original request now."
+                ),
+            }
+        )
+        try:
+            response = litellm.completion(
+                model=self.model_name,
+                messages=conversation,
+                temperature=0.2,
+                stream=False,
+                **completion_kwargs,
+            )
+            content = response.choices[0].message.content or ""
+            content = re.sub(
+                r"<(?:think|thought|reasoning)>.*?(?:</(?:think|thought|reasoning)>|$)",
+                "",
+                content,
+                flags=re.DOTALL | re.IGNORECASE,
+            ).strip()
+            final_response = content or final_response
+        except Exception:
+            pass
 
         fallback_msg = final_response or "Completed tool operations."
         yield AgentEvent(type="final_answer", data=fallback_msg)
