@@ -1,0 +1,5 @@
+provider: ollama
+ollama_url: http://localhost:11434/v1/systemone
+native_url: http://127.0.0.1:8001/v1/systemone
+shadow_mode: false
+model: laya

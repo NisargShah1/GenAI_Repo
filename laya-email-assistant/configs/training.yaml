@@ -1,0 +1,27 @@
+model:
+  repository: convaiinnovations/laya
+  revision: null
+  local_path: ./models/laya-base
+
+dataset:
+  snapshot_path: ./data/training/snapshots/latest
+  task: priority
+  split_strategy: thread_grouped
+
+training:
+  device: cpu
+  num_threads: 4
+  max_concurrent_jobs: 1
+  method: native
+  output_dir: ./models/candidates/laya-priority-v1
+
+evaluation:
+  validation_required: true
+  test_required: true
+  compare_with_base: true
+  save_predictions: true
+
+deployment:
+  default_provider: ollama
+  shadow_mode: true
+  automatic_promotion: false
